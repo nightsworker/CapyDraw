@@ -15,6 +15,25 @@ async function syncReservePlans(mainRef, now = new Date()) {
   });
 }
 
+async function syncReservePlansIfNeeded(mainRef, now = new Date()) {
+  // Writer contract: every supported mutation of reserve inputs either runs
+  // plans.ensure() before its root write/transaction, or calls the full sync
+  // before publishing a draw. Therefore a current persisted marker proves the
+  // dated plans were reconciled; process memory is never part of correctness.
+  const markerSnapshot = await mainRef.child(plans.SYNC_MARKER_KEY).get();
+  if (plans.isSyncMarkerCurrent(markerSnapshot.val(), now)) {
+    return {status: "current", transaction: null};
+  }
+  const transaction = await syncReservePlans(mainRef, now);
+  const marker = transaction && transaction.snapshot &&
+    transaction.snapshot.child(plans.SYNC_MARKER_KEY).val();
+  return {
+    status: transaction && transaction.committed ? "synced" :
+      plans.isSyncMarkerCurrent(marker, now) ? "current-after-race" : "not-synced",
+    transaction,
+  };
+}
+
 function renderPendingDraw(record, item, bindings, groupId) {
   const {message} = buildDrawLineMessage(record, bindings || {}, groupId, {useCurrentReserves: true});
   const originalText = item.message && item.message.text || "";
@@ -29,4 +48,4 @@ function renderPendingDraw(record, item, bindings, groupId) {
   };
 }
 
-module.exports = {syncReservePlans, renderPendingDraw};
+module.exports = {syncReservePlans, syncReservePlansIfNeeded, renderPendingDraw};

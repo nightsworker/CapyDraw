@@ -371,6 +371,8 @@ Command 的原始結構化結果不變，再以 80% 機率加入簡短 opening�
 
 `scheduleDispatcher` 是唯一的 Firebase Functions v2 `onSchedule` dispatcher，每分鐘以 `Asia/Taipei` 執行一次。它不綁定 LINE Channel Access Token，也不呼叫 LINE Push API；occurrence 到期時只在正式 `lineSettings/defaultGroupId` 對應的 private queue 建立 pending announcement。群組下一個具有 reply token 的 message event 會 claim 最舊的 pending，與該事件本身的 command／AI／人格回覆合併成單一 LINE Reply request。自動流程不會因等待過久改用 Push，因此不消耗主動訊息額度，實際送達時間可能晚於設定時間。
 
+每分鐘補位維護先只讀 `guildDraw/main/reserveSyncMarker`。標記包含 Asia/Taipei 的今日、明日、補位池版本及同步格式版本；標記符合時不會對 `guildDraw/main` 執行 transaction。跨日、舊資料缺少標記或版本升級時才回退到原本的整樹 transaction。所有正式前端 root 寫入都必須在 `set()` 前執行 `ReservePlans.ensure()`，補位 transaction 也必須先 ensure；手動 LINE 發送及 pending draw 渲染則保留強制完整同步。未來若修改 planner 語意，需同步提高 `SYNC_MARKER_VERSION`，不得以 process memory 取代持久化標記。
+
 明日抽籤設定在 `guildDraw/lineSchedules/tomorrowDraw`。每天設定時間只找隔天日期；沒有紀錄時將 occurrence 設為 `waiting-for-draw` 並以 `nextCheckAt` 每 5 分鐘重查，23:59 最後檢查仍不存在才標為 `expired-no-draw`，隔天使用全新的 runKey。同日期多筆仍 fail closed 為 `ambiguous-draw-records`。找到單筆 unpublished draw 後建立 canonical draw pending，並以 `📅 明日抽籤（M/D 星期X）` 明確標示結果日期與星期，再標成 `queued-for-reply`；已成功建立的 pending 不受 23:59 限制，可跨午夜等待。Reply 前會再次讀取 history：若管理員已手動 Push 或 backfill，pending 會取消而不重送。只有 LINE Reply 成功後才寫入有效 `lineSentAt`、增加 `lineSendCount`、設 `lastLineSendStatus = sent` 與 `lastLineSendMode = reply`，使既有 `isDrawPublishedToLine()` 成立；Reply 失敗則釋放 claim，抽籤仍保持 unpublished。
 
 固定公告與明日抽籤的 occurrence identity 都以「排程／類型 + Asia/Taipei 日期」為準，設定時間只決定當天何時到期。管理員在同一天修改時間不會建立第二個 run 或 pending，也不會重新發送已排隊或已送出的公告；既有包含時間的 legacy run 仍會依 occurrence date 被沿用，避免改版當天重複。

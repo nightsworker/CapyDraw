@@ -37,6 +37,14 @@ test("scheduler binds OpenAI only and has no automatic LINE push path", () => {
   assert.match(scheduleRuntime, /enqueueAnnouncement\(pending\)/u);
 });
 
+test("dispatcher gates reserve reconciliation with the small persisted marker", () => {
+  const handler = indexSource.match(/exports\.scheduleDispatcher = onSchedule\([\s\S]*?(?=\nexports\.|$)/u);
+  assert.ok(handler);
+  assert.match(handler[0], /const reserveSync = await syncReservePlansIfNeeded\(db\.ref\("guildDraw\/main"\), now\)/u);
+  assert.doesNotMatch(handler[0], /await syncReservePlans\(db\.ref\("guildDraw\/main"\), now\)/u);
+  assert.match(handler[0], /Reserve plan synchronization incomplete/u);
+});
+
 test("manual sendDrawToLine remains the explicit stable retry-key push path", () => {
   const manual = indexSource.match(
     /exports\.sendDrawToLine[\s\S]*?(?=exports\.backfillDrawLinePublished)/u);
@@ -47,6 +55,7 @@ test("manual sendDrawToLine remains the explicit stable retry-key push path", ()
   assert.ok(callLine);
   assert.match(callLine[0], /"X-Line-Retry-Key": retryKey/u);
   assert.match(callLine[0], /response\.status === 409/u);
+  assert.match(manual[0], /await syncReservePlans\(db\.ref\("guildDraw\/main"\)\)/u);
 });
 
 test("pending queue and schedules remain server-only under RTDB deny rules", () => {
@@ -87,6 +96,7 @@ test("webhook collects normal and pending messages before one direct Reply API c
   assert.ok(wrapper);
   assert.match(wrapper[0], /replyCollectorStorage\.run/u);
   assert.match(wrapper[0], /consumePendingAnnouncements/u);
+  assert.match(wrapper[0], /ensurePlans: \(\) => syncReservePlans\(db\.ref\("guildDraw\/main"\)\)/u);
   assert.match(wrapper[0], /normalMessages: collector\.messages/u);
   assert.match(wrapper[0], /sendReplyMessagesNow\(event\.replyToken/u);
   assert.doesNotMatch(wrapper[0], /pushLineMessages|\/message\/push/u);

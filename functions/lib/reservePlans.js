@@ -7,12 +7,33 @@
   "use strict";
 
   const POOL_VERSION = 2;
+  // Bump this whenever planner semantics change in a way that requires an
+  // already-current day to be reconciled again after deployment.
+  const SYNC_MARKER_KEY = "reserveSyncMarker";
+  const SYNC_MARKER_VERSION = 1;
 
   function day(now = new Date()) {
     return new Date(new Date(now).getTime() + 8 * 3600000).toISOString().slice(0, 10);
   }
   function nextDay(date, offset = 1) {
     return new Date(Date.parse(`${date}T00:00:00Z`) + offset * 86400000).toISOString().slice(0, 10);
+  }
+  function buildSyncMarker(now = new Date()) {
+    const planDate = day(now);
+    return {
+      version: SYNC_MARKER_VERSION,
+      planDate,
+      tomorrowDate: nextDay(planDate),
+      poolVersion: POOL_VERSION,
+    };
+  }
+  function isSyncMarkerCurrent(marker, now = new Date()) {
+    const expected = buildSyncMarker(now);
+    return Boolean(marker && typeof marker === "object" &&
+      marker.version === expected.version &&
+      marker.planDate === expected.planDate &&
+      marker.tomorrowDate === expected.tomorrowDate &&
+      marker.poolVersion === expected.poolVersion);
   }
   function unique(values) {
     return [...new Set((Array.isArray(values) ? values : []).filter(Boolean))];
@@ -215,6 +236,8 @@
       state.tomorrowReserveDate = tomorrow;
       reconcileTomorrow(state, tomorrow, pick);
     }
+    // Written last so a failed reconciliation can never advertise completion.
+    state[SYNC_MARKER_KEY] = buildSyncMarker(now);
     return state;
   }
   function refresh(state, date, options = {}) {
@@ -269,5 +292,20 @@
   function skip(state, options = {}) {
     return consume(state, {...options, action: "skipped", replaced: ""});
   }
-  return {day, nextDay, allowedMembers, eligibleMembers, ensure, refresh, consume, skip, recordFor};
+  return {
+    POOL_VERSION,
+    SYNC_MARKER_KEY,
+    SYNC_MARKER_VERSION,
+    day,
+    nextDay,
+    buildSyncMarker,
+    isSyncMarkerCurrent,
+    allowedMembers,
+    eligibleMembers,
+    ensure,
+    refresh,
+    consume,
+    skip,
+    recordFor,
+  };
 });

@@ -17,7 +17,11 @@ const {
   processMiaobingAiRequest,
 } = require("./lib/ai");
 const {reserveAiUsage} = require("./lib/aiRateLimit");
-const {syncReservePlans, renderPendingDraw} = require("./lib/reserveRuntime");
+const {
+  syncReservePlans,
+  syncReservePlansIfNeeded,
+  renderPendingDraw,
+} = require("./lib/reserveRuntime");
 const {
   loadPublishedDrawKnowledge,
   planPublishedDrawQuery,
@@ -2128,7 +2132,12 @@ exports.scheduleDispatcher = onSchedule({
 }, async () => {
   const db = getDatabase();
   const now = new Date();
-  await syncReservePlans(db.ref("guildDraw/main"), now);
+  const reserveSync = await syncReservePlansIfNeeded(db.ref("guildDraw/main"), now);
+  if (reserveSync.status === "not-synced") {
+    logger.warn("Reserve plan synchronization incomplete", {status: reserveSync.status});
+  } else if (reserveSync.status !== "current") {
+    logger.info("Reserve plan synchronization", {status: reserveSync.status});
+  }
   const [tomorrowSnapshot, tomorrowRunsSnapshot, itemsSnapshot, runsSnapshot,
     bindingsSnapshot, settingsSnapshot] = await Promise.all([
     db.ref("guildDraw/lineSchedules/tomorrowDraw").get(),
