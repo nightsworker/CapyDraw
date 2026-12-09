@@ -35,11 +35,13 @@ async function syncReservePlansIfNeeded(mainRef, now = new Date()) {
 }
 
 function renderPendingDraw(record, item, bindings, groupId) {
-  const {message} = buildDrawLineMessage(record, bindings || {}, groupId, {useCurrentReserves: true});
+  const {message, mentionFallbacks} = buildDrawLineMessage(
+    record, bindings || {}, groupId, {useCurrentReserves: true});
   const originalText = item.message && item.message.text || "";
   const prefix = originalText.includes("\n\n") ? originalText.split("\n\n")[0] : "";
   return {
     ...item,
+    mentionFallbacks,
     message: {...message, text: prefix ? `${prefix}\n\n${message.text}` : message.text},
     reserveSnapshot: {
       names: record.reserves || [],

@@ -153,7 +153,7 @@ async function sendDrawLineRecord({
       to: groupId,
       messages: [rendered.message],
       retryKey: claim.state.retryKey,
-    });
+    }, rendered.mentionFallbacks);
   } catch (error) {
     await finishDrawClaim(claimRef, claim, "failed", {
       now: new Date(),

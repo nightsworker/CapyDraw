@@ -13,6 +13,7 @@ const {
 } = require("../lib/linePendingAnnouncements");
 const {consumePendingAnnouncements} = require("../lib/linePendingRuntime");
 const {renderPendingDraw} = require("../lib/reserveRuntime");
+const {sendWithDrawMentionFallback} = require("../lib/lineDrawMentions");
 const {
   isDrawPublishedToLine,
   planPublishedDrawQuery,
@@ -623,6 +624,37 @@ test("queued draw reconciles plans before loading and publishes the actual lates
   assert.match(calls[0][0].text,/1\. Player @New/u);
   assert.doesNotMatch(calls[0][0].text,/@Old/u);
   assert.deepEqual(db.ref("guildDraw/main/history/0").value().lineReserves,["New - Player"]);
+});
+
+test("an existing draw pending with no chat reply publishes once after invalid mention fallback", async () => {
+  const record = drawRecord();
+  const db = new MemoryDb({guildDraw: {main: {history: [record]}}});
+  const pending = drawPending();
+  await addPending(db, pending);
+  const bindings = {
+    rain: {playerName: record.captain, lineGroupId: GROUP_ID, lineUserId: "U_LEFT"},
+  };
+  let sends = 0;
+  const outcome = await consumePendingAnnouncements({
+    db, event: event(), defaultGroupId: GROUP_ID, normalMessages: [],
+    renderDraw: (current, item) => renderPendingDraw(current, item, bindings, GROUP_ID),
+    sendReply: (messages, {pendingIds}, drawMessages) => sendWithDrawMentionFallback({
+      messages, drawMessages,
+      checkGroup: async () => {},
+      checkMember: async () => { throw Object.assign(new Error("absent"), {lineStatus: 404}); },
+      send: async ([message]) => {
+        sends += 1;
+        assert.deepEqual(pendingIds, [pending.id]);
+        assert.equal(message.type, "text");
+        assert.match(message.text, /船長：流鬼\n/u);
+        assert.equal(isDrawPublishedToLine(db.ref("guildDraw/main/history/0").value()), false);
+      },
+    }),
+  });
+  assert.equal(sends, 1);
+  assert.equal(outcome.status, "sent-via-reply");
+  assert.equal(pendingItem(db, pending.id).status, "sent");
+  assert.equal(db.ref("guildDraw/main/history/0").value().lineSendCount, 1);
 });
 
 test("manual publication while pending causes cancellation without Reply", async () => {

@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const {isDrawPublishedToLine} = require("../lib/drawKnowledge");
 const {selectDrawRecordByDate, sendDrawLineRecord} = require("../lib/drawLineDelivery");
+const {sendWithDrawMentionFallback} = require("../lib/lineDrawMentions");
 const {
   TERMINAL_RUN_STATUSES,
   dispatchFixedOccurrence,
@@ -134,21 +135,30 @@ test("same-date multiple draw records fail closed as ambiguous", () => {
 });
 
 test("manual draw delivery remains an explicit push and publishes only after success", async () => {
-  const historyRef = memoryRef([drawRecord()]);
+  const record = drawRecord();
+  const historyRef = memoryRef([record]);
   const order = [];
   const result = await sendDrawLineRecord({
     historyRef,
     claimsRef: memoryRef({}),
     recordId: "draw-2026-08-15",
     groupId: "G",
-    bindings: {},
+    bindings: {rain: {playerName: record.captain, lineGroupId: "G", lineUserId: "U_LEFT"}},
     owner: "manual",
     retryNamespace: "manual-one",
     allowRepublish: true,
-    pushMessage: async ({messages}) => {
-      order.push("push");
-      assert.equal(messages[0].type, "textV2");
-    },
+    pushMessage: ({messages, retryKey}, names) => sendWithDrawMentionFallback({
+      messages, drawMessages: new Map([[messages[0], names]]),
+      checkGroup: async () => {},
+      checkMember: async () => { throw Object.assign(new Error("absent"), {lineStatus: 404}); },
+      send: async ([message]) => {
+        order.push("push");
+        assert.ok(retryKey);
+        assert.equal(message.type, "text");
+        assert.match(message.text, /船長：流鬼\n/u);
+        assert.equal(isDrawPublishedToLine(historyRef.value()[0]), false);
+      },
+    }),
   });
   order.push("returned");
   assert.equal(result.status, "sent");

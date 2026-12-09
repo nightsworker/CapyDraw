@@ -116,7 +116,7 @@ test("Reply API failures log safe LINE details without credentials or raw identi
   assert.match(callLine[0], /pendingIds: diagnostics\.pendingIds/u);
   assert.match(sendReply[0], /diagnostics: \{messageCount: messages\.length, pendingIds\}/u);
   const errorLog = callLine[0].match(
-    /logger\.error\("LINE Messaging API request failed"[\s\S]*?\}\)\);/u);
+    /const log = buildLineErrorLog\(\{[\s\S]*?\}\);\s*logger\.error\("LINE Messaging API request failed", log\);/u);
   assert.ok(errorLog);
   assert.doesNotMatch(errorLog[0], /replyToken|Authorization|token|groupId|userId/u);
 });

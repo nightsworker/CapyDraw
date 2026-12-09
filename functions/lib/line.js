@@ -508,6 +508,7 @@ function escapeTextV2Literal(value) {
 function buildDrawLineMessage(record, bindings, groupId, {useCurrentReserves = false} = {}) {
   if (!record || typeof record !== "object") throw new Error("抽籤紀錄格式不正確。");
   const substitutions = {};
+  const mentionFallbacks = {};
   const unboundMembers = [];
   let mentionIndex = 0;
 
@@ -518,6 +519,7 @@ function buildDrawLineMessage(record, bindings, groupId, {useCurrentReserves = f
     if (binding) {
       const key = `mention${mentionIndex++}`;
       mentionText = `{${key}}`;
+      mentionFallbacks[key] = includeGameId ? "" : member.gameId;
       substitutions[key] = {
         type: "mention",
         mentionee: {type: "user", userId: binding.lineUserId},
@@ -558,7 +560,7 @@ function buildDrawLineMessage(record, bindings, groupId, {useCurrentReserves = f
   ];
   const message = {type: "textV2", text: lines.join("\n")};
   if (Object.keys(substitutions).length) message.substitution = substitutions;
-  return {message, unboundMembers};
+  return {message, unboundMembers, mentionFallbacks};
 }
 
 function isGroupMessageEvent(event) {

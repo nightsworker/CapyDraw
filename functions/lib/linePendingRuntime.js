@@ -167,7 +167,9 @@ async function consumePendingAnnouncements({
   }
 
   try {
-    await sendReply(messages, {pendingIds: prepared.ready.map((item) => item.id)});
+    await sendReply(messages, {pendingIds: prepared.ready.map((item) => item.id)},
+      new Map(prepared.ready.filter((item) => item.type === "draw" && item.mentionFallbacks)
+        .map((item) => [item.message, item.mentionFallbacks])));
   } catch (error) {
     await failDrawClaims(prepared.drawClaims, error, new Date());
     await settlePendingBatch(groupRef, claim, {

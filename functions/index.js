@@ -162,6 +162,7 @@ const {
 } = require("./lib/linePendingAnnouncements");
 const {consumePendingAnnouncements} = require("./lib/linePendingRuntime");
 const {buildLineErrorLog} = require("./lib/lineApiDiagnostics");
+const {sendWithDrawMentionFallback} = require("./lib/lineDrawMentions");
 const {
   createScheduleWrapper,
   generateMiaobingScheduleWrapper,
@@ -239,10 +240,12 @@ async function withAdminRequest(req, res, methods, handler) {
 async function callLine(path, token, body, method = "POST", {
   retryKey = null,
   diagnostics = {},
+  signal,
 } = {}) {
   const startedAt = Date.now();
   const response = await fetch(`${LINE_API_BASE}${path}`, {
     method,
+    signal,
     headers: {
       Authorization: `Bearer ${token}`,
       ...(body ? {"Content-Type": "application/json"} : {}),
@@ -260,24 +263,48 @@ async function callLine(path, token, body, method = "POST", {
     } catch {
       errorBody = null;
     }
-    logger.error("LINE Messaging API request failed", buildLineErrorLog({
+    const log = buildLineErrorLog({
       path,
       status: response.status,
       errorBody,
       messageCount: diagnostics.messageCount,
       elapsedMs: Date.now() - startedAt,
       pendingIds: diagnostics.pendingIds,
-    }));
+    });
+    logger.error("LINE Messaging API request failed", log);
     const error = new Error(`LINE Messaging API 回傳 ${response.status}。`);
     error.lineStatus = response.status;
+    if (response.status === 400 && (log.endpoint === "reply" || log.endpoint === "push")) {
+      Object.defineProperties(error, {
+        lineDetails: {value: log.details},
+        lineErrorMessage: {value: log.lineErrorMessage},
+      });
+    }
     throw error;
   }
   if (response.status === 204) return null;
   return response.json();
 }
 
-async function pushLineMessages({to, messages, retryKey} = {}) {
-  return callLine("/message/push", LINE_CHANNEL_ACCESS_TOKEN.value(), {to, messages}, "POST", {retryKey});
+function drawMentionChecks(groupId, token) {
+  const groupPath = `/group/${encodeURIComponent(groupId)}`;
+  return {
+    checkGroup: () => callLine(`${groupPath}/summary`, token, null, "GET",
+      {signal: AbortSignal.timeout(2000)}),
+    checkMember: (userId) => fetchGroupMemberProfile(groupId, userId, token,
+      {signal: AbortSignal.timeout(2000)}),
+  };
+}
+
+async function pushLineMessages({to, messages, retryKey} = {}, mentionFallbacks) {
+  const token = LINE_CHANNEL_ACCESS_TOKEN.value();
+  return sendWithDrawMentionFallback({
+    messages,
+    drawMessages: new Map([[messages[0], mentionFallbacks]]),
+    ...drawMentionChecks(to, token),
+    send: (prepared) => callLine("/message/push", token, {to, messages: prepared}, "POST",
+      {retryKey, diagnostics: {messageCount: prepared.length}}),
+  });
 }
 
 function normalizeReplyMessages(lineMessages) {
@@ -806,12 +833,13 @@ async function handleMiaobingPrivateAdminAi(event, token) {
   await handleMiaobingAi({event, aiPlan, token, isPrivateAdminTest: true});
 }
 
-async function fetchGroupMemberProfile(groupId, userId, token) {
+async function fetchGroupMemberProfile(groupId, userId, token, options) {
   return callLine(
     `/group/${encodeURIComponent(groupId)}/member/${encodeURIComponent(userId)}`,
     token,
     null,
     "GET",
+    options,
   );
 }
 
@@ -1448,6 +1476,7 @@ async function runReplySuccessHooks(hooks) {
 }
 
 async function processLineWebhookEventWithPending(event, payload, token) {
+  const startedAt = Date.now();
   const isGroupMessage = Boolean(event && event.type === "message" && event.replyToken &&
     event.source && event.source.type === "group" && event.source.groupId);
   if (!isGroupMessage) return processLineWebhookEvent(event, payload, token);
@@ -1464,8 +1493,16 @@ async function processLineWebhookEventWithPending(event, payload, token) {
       ensurePlans: () => syncReservePlans(db.ref("guildDraw/main")),
       renderDraw: async (record, item) => renderPendingDraw(record, item,
         (await db.ref("guildDraw/lineBindings").get()).val() || {}, defaultGroupId),
-      sendReply: (messages, diagnostics) =>
-        sendReplyMessagesNow(event.replyToken, messages, token, diagnostics),
+      sendReply: (messages, diagnostics, drawMessages = new Map()) =>
+        sendWithDrawMentionFallback({
+          messages,
+          drawMessages,
+          ...drawMentionChecks(defaultGroupId, token),
+          send: (prepared) => sendReplyMessagesNow(event.replyToken, prepared, token, diagnostics),
+          canRetry: () => !event.deliveryContext?.isRedelivery &&
+            Number.isFinite(event.timestamp) && Date.now() - event.timestamp < 55000 &&
+            Date.now() - startedAt < 24000,
+        }),
     });
     if (outcome.messages && outcome.messages.length) {
       await runReplySuccessHooks(collector.successHooks);
