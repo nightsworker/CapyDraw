@@ -267,25 +267,47 @@
     snapshot(state, date, state[key], state[originalKey]);
     return before.filter(ref => !state[key].includes(ref));
   }
-  function consume(state, {expected, replaced = "", action = "filled", now = new Date(), pick = randomIndex} = {}) {
+  function consume(state, {expected, replaced = "", action = "filled", now = new Date(), pick = randomIndex,
+    previousDate = null} = {}) {
     if (!["filled", "skipped"].includes(action)) throw new Error("補位操作不正確。");
     ensure(state, {now, pick});
-    if (!state.reserveQueue.length || (expected && state.reserveQueue[0] !== expected)) {
+    const date = previousDate || state.reservePlanDate;
+    const row = state.reserveCalls?.[date];
+    if (row?.busy) throw new Error("LINE 補位通知發送中或待核對，請稍後再試。");
+    const record = recordFor(state, date);
+    let queue = state.reserveQueue;
+    if (previousDate) {
+      if (previousDate !== nextDay(state.reservePlanDate, -1) || !expected ||
+          !row?.called?.["m" + expected] || !Array.isArray(record?.lineReserveIdentity)) {
+        throw new Error("找不到前一日已呼叫的補位。");
+      }
+      queue = record.lineReserveIdentity.map(x => x.memberId)
+        .filter(id => !row.confirmed?.["m" + id] && !(record.reserveUses || []).some(u => u.memberId === id));
+    }
+    if (!queue.length || (expected && queue[0] !== expected)) {
       throw new Error("補位名單已變更或無可用人選，請重新操作。");
     }
-    const record = recordFor(state, state.reservePlanDate);
     if (replaced && (!record || !(record.cabin4 || []).includes(replaced))) throw new Error("替補對象必須是今日第四船艙成員。");
-    const ref = state.reserveQueue.shift();
+    const ref = queue.shift();
+    if (identityMode(state)) {
+      state.reserveCalls ||= {};
+      const calls = state.reserveCalls[date] ||= {};
+      calls.confirmed ||= {};
+      calls.confirmed["m" + ref] = action;
+      for (const key of Object.keys(state.reserveCalls)) {
+        if (key < nextDay(state.reservePlanDate, -1) && !state.reserveCalls[key].busy) delete state.reserveCalls[key];
+      }
+    }
     const chief = president(state);
     if (ref !== chief) {
       state.reservePool = references(state, state.reservePool || []).filter(member => member !== ref);
       state.reserveUsedPool = unique([...references(state, state.reserveUsedPool || []), ref]);
     }
     const use = {member: memberName(state, ref), ...(identityMode(state) ? {memberId: ref} : {}),
-      action, replaced, date: state.reservePlanDate, at: new Date(now).toISOString()};
+      action, replaced, date, at: new Date(now).toISOString()};
     state.reserveUses = [...(state.reserveUses || []), use];
     if (record) record.reserveUses = [...(record.reserveUses || []), use];
-    snapshot(state, state.reservePlanDate, state.reserveQueue,
+    if (!previousDate) snapshot(state, state.reservePlanDate, state.reserveQueue,
       storedOriginal(state, "reserveOriginalQueue", "reserveQueue"));
     return use;
   }

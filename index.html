@@ -231,6 +231,10 @@
         <p class="hint">刷新依上方選定日期更新今日或明日名單；今天補上後，明日名單也會同步更新。</p>
         <h3>今日補位</h3>
         <div id="reservePanel" class="current-result"></div>
+        <div id="sailingAdmin" hidden>
+          <button id="sailingRefresh" class="btn secondary small requires-line-admin">查看／更新每日發船狀態</button>
+          <div id="sailingStatus" class="current-result"></div>
+        </div>
         <div class="draw-row"><h3>明日預定補位</h3><button class="btn secondary requires-auth" id="refreshTomorrowReservesBtn">刷新明日</button></div>
         <div id="tomorrowReservePanel" class="current-result"></div>
         <div class="message" id="reserveMessage"></div>
@@ -587,7 +591,7 @@
   <script src="history-publication-ui.js"></script>
   <script src="line-schedules-ui.js"></script>
   <script src="functions/lib/memberIdentity.js"></script>
-  <script src="functions/lib/reservePlans.js?v=daily-reserves-v4-chief20"></script>
+  <script src="functions/lib/reservePlans.js?v=daily-reserves-v4-chief20-sailing1"></script>
   <script src="draw-role-exclusions.js?v=weekday-restrictions-v1"></script>
   <script>
     window.addEventListener("error", function (event) {
@@ -971,6 +975,8 @@
       const canUseLineLogin = canWrite && Boolean(firebaseUser) && !lineSending && !lineAdminSaving;
       document.querySelectorAll(".requires-line-login").forEach(el => { el.disabled = !canUseLineLogin; });
       const canManageLine = canUseLineLogin && lineAdminAuthorized;
+      $("sailingAdmin").hidden = !(firebaseUser && isUnlocked && lineAdminAuthorized);
+      if ($("sailingAdmin").hidden) $("sailingStatus").replaceChildren();
       document.querySelectorAll(".requires-line-admin").forEach(el => { el.disabled = !canManageLine; });
       $("automationTabBtn").style.display = lineAdminAuthorized ? "inline-flex" : "none";
       if (!lineAdminAuthorized && $("automationPanel").classList.contains("active")) {
@@ -1044,7 +1050,10 @@
       const normalized = normalizeState(nextState);
       ReservePlans.ensure(normalized, {pick: randomIndex});
       assertIdentityStateWritable(normalized);
-      await dbRef.set(normalized);
+      // LINE may acquire a reserve lock between this render and a full website save.
+      // Leave the coordination child untouched, even for stale clients.
+      const {reserveCalls: _calls, ...changes} = normalized;
+      await dbRef.update(changes);
     }
 
     async function refreshFromCloud() {
@@ -1271,6 +1280,11 @@
       const tomorrow = state.tomorrowReserveDate || ReservePlans.nextDay(today);
       $("reservePanel").innerHTML = `<div><span class="pill">${escapeHtml(today)}</span><span class="pill">${state.reserveQueue.length} / 5 人</span></div>${state.reserveQueue.map((ref, index) => `<div class="result-line"><div class="result-role">補位 #${index + 1}</div><div class="reserve-name"><span class="result-name">${escapeHtml(displayMemberReference(ref))}</span>${index === 0 ? '<span class="line-actions"><button id="useReserveBtn" class="btn small requires-auth">補上</button><button id="skipReserveBtn" class="btn secondary small requires-auth">跳過</button></span>' : ""}</div></div>`).join("")}${state.reserveQueue.length ? "" : '<p class="empty">尚無補位，按「補滿今日」即可補滿名單。</p>'}${(state.reserveUses || []).slice(-5).reverse().map(use => `<div class="hint">${escapeHtml(formatDateTime(use.at))}：${reserveUseDescription(use)}</div>`).join("")}`;
       $("tomorrowReservePanel").innerHTML = `<div><span class="pill">${escapeHtml(tomorrow)}</span><span class="pill">${state.tomorrowReserveQueue.length} / 5 人</span></div>${state.tomorrowReserveQueue.map((ref, index) => `<div class="result-line"><div class="result-role">預定 #${index + 1}</div><div class="result-name">${escapeHtml(displayMemberReference(ref))}</div></div>`).join("")}${state.history.some(r => r.date === tomorrow) ? "" : '<p class="hint">明日船艙尚未抽出；抽出後會自動排除已上船的人。</p>'}`;
+      const calls = state.reserveCalls?.[today];
+      $("reservePanel").querySelectorAll(".reserve-name .result-name").forEach((el, index) => {
+        if (calls?.called?.["m" + state.reserveQueue[index]]) el.append("（LINE 已呼叫，待確認）");
+      });
+      if (calls?.busy) $("reservePanel").append("LINE 補位通知處理中或待核對");
       if (!state.reserveQueue.length) return;
       const box = document.createElement("div");
       box.className = "pool-controls";
@@ -1732,6 +1746,55 @@
       }
       return payload;
     }
+
+    async function showSailingDays() {
+      const box = $("sailingStatus");
+      const user = firebaseUser;
+      if (!user || !lineAdminAuthorized || !isUnlocked) return;
+      try {
+        const {days, enabled} = await callLineAdminFunction("getSailingDays", {method: "GET"});
+        if (user !== firebaseUser || !lineAdminAuthorized || !isUnlocked) return;
+        const time = ms => ms ? new Date(ms).toLocaleString("zh-TW", {timeZone: "Asia/Taipei"}) : "—";
+        box.textContent = enabled ? "每日發船（台灣時間）" : "自動化已關閉";
+        for (const s of days) {
+          const panel = document.createElement("div");
+          panel.className = "result-line";
+          panel.style.whiteSpace = "pre-line";
+          const confirmed = state.reserveCalls?.[s.date]?.confirmed || {};
+          const pending = s.reserves.filter(id => !confirmed["m" + id]);
+          panel.textContent = [
+            s.date + " ｜ " + s.status + " " + s.issue,
+            "原船長：" + displayMemberReference(s.captain) + "　實際：" + displayMemberReference(s.effective) +
+              (s.takeoverAt ? "（守護天使接替）" : ""),
+            "指定：" + time(s.departAt) + "　通知成功 T0：" + time(s.t0),
+            "四艙提醒：" + time(s.remindAt) + "　已送：" + time(s.cabinSentAt),
+            "補位開放：" + time(s.openAt),
+            ...s.reserves.map((id, i) => (i + 1) + ". " + displayMemberReference(id) +
+              (s.called.includes(id) ? " 已呼叫" : "") +
+              ({filled: " 已補上", skipped: " 已跳過"}[confirmed["m" + id]] ||
+                (s.called.includes(id) ? " 待確認" : " 剩餘"))),
+          ].join("\n");
+          box.append(panel);
+          const expected = pending[0];
+          if (s.date !== ReservePlans.nextDay(todayString(), -1) || !s.called.includes(expected)) continue;
+          for (const [action, label] of [["filled", "補上"], ["skipped", "跳過"]]) {
+            const button = document.createElement("button");
+            button.className = "btn secondary small requires-line-admin";
+            button.textContent = s.date + " " + displayMemberReference(expected) + "：" + label;
+            button.onclick = async () => {
+              if (!lineAdminAuthorized || !confirm(button.textContent + "？")) return;
+              try {
+                await mutateReservePlans(working => ReservePlans.consume(working,
+                  {previousDate: s.date, expected, action, pick: randomIndex}));
+                await showSailingDays();
+              } catch (err) { box.textContent = err.message; }
+            };
+            box.append(button);
+          }
+        }
+      } catch (err) { box.textContent = err.message; }
+    }
+    $("sailingRefresh").addEventListener("click", showSailingDays);
 
     async function backfillLegacyLinePublication(recordId) {
       const record = state.history.find(item => item.id === recordId);

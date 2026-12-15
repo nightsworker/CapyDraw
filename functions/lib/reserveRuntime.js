@@ -34,9 +34,9 @@ async function syncReservePlansIfNeeded(mainRef, now = new Date()) {
   };
 }
 
-function renderPendingDraw(record, item, bindings, groupId) {
+function renderPendingDraw(record, item, bindings, groupId, sailing = false) {
   const {message, mentionFallbacks} = buildDrawLineMessage(
-    record, bindings || {}, groupId, {useCurrentReserves: true});
+    record, bindings || {}, groupId, {useCurrentReserves: true, sailing});
   const originalText = item.message && item.message.text || "";
   const prefix = originalText.includes("\n\n") ? originalText.split("\n\n")[0] : "";
   return {

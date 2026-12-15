@@ -72,16 +72,17 @@ async function prepareClaimedPending({claim, historyRef, drawClaimsRef, now, ren
   return {ready, cancelledIds, releasedIds, drawClaims};
 }
 
-async function finishDownstreamState({db, item, drawState, sentAt}) {
+async function finishDownstreamState({db, item, drawState, sentAt, onPublished}) {
   const warnings = [];
   if (item.type === "draw" && drawState) {
     try {
-      await markDrawPublished(drawState.recordRef, {
+      const published = await markDrawPublished(drawState.recordRef, {
         sentAt, deliveryMode: "reply", reserveSnapshot: item.reserveSnapshot || null,
       });
       await finishDrawClaim(drawState.claimRef, drawState.claim, "sent", {
         now: new Date(sentAt),
       });
+      if (onPublished) await onPublished(published);
     } catch (error) {
       warnings.push(String(error && (error.code || error.name) || "publication-failed").slice(0, 80));
     }
@@ -122,6 +123,8 @@ async function consumePendingAnnouncements({
   event,
   defaultGroupId,
   normalMessages = [],
+  sailing,
+  clock = () => new Date(),
   sendReply,
   ensurePlans,
   renderDraw,
@@ -138,25 +141,47 @@ async function consumePendingAnnouncements({
 
   const groupRef = pendingGroupRef(db, defaultGroupId);
   const claim = await claimPendingBatch(groupRef, {
+    preferredId: sailing?.command?.preferredId,
+    sailingFilter: sailing?.filter,
     eventId: webhookEventId(event),
     maxItems: pendingClaimCapacity(normal.length),
     now,
   });
-  if (!claim.claimed) {
+  if (!claim.claimed && !sailing?.command?.date) {
     if (normal.length) await sendReply(normal, {pendingIds: []});
     return {status: normal.length ? "normal-only" : claim.reason, claim, messages: normal,
       sentPending: []};
   }
 
-  const historyRef = db.ref("guildDraw/main/history");
-  if (ensurePlans && claim.items.some(item => item.type === "draw")) await ensurePlans();
+  const hasDraw = claim.items.some(item => item.type === "draw");
+  const historyRef = hasDraw ? db.ref("guildDraw/main/history") : null;
+  if (ensurePlans && hasDraw) await ensurePlans();
   const drawClaimsRef = db.ref("guildDraw/lineSchedules/drawClaims");
   const prepared = await prepareClaimedPending({claim, historyRef, drawClaimsRef, now, renderDraw});
   for (const [itemId, value] of prepared.drawClaims.entries()) {
     value.claimRef = drawClaimsRef.child(drawClaimKey(
       prepared.ready.find((item) => item.id === itemId).drawRecordId));
   }
-  const messages = replyPayload(normal, prepared.ready.map((item) => item.message));
+  const flights = sailing?.command?.date ? [sailing.command] : [];
+  const mentions = new Map(flights.map(entry => [entry.message, entry.mentionFallbacks]));
+  const ready = [];
+  for (const item of prepared.ready) {
+    if (item.type !== "sailing") {
+      ready.push(item);
+      if (item.type === "draw" && item.mentionFallbacks) mentions.set(item.message, item.mentionFallbacks);
+      continue;
+    }
+    const entry = await sailing?.prepare(item, claim.eventKey, clock()).catch(() => ({release: true}));
+    if (!sailing || entry?.release) prepared.releasedIds.push(item.id);
+    else if (!entry) prepared.cancelledIds.push(item.id);
+    else {
+      flights.push(entry);
+      ready.push(entry);
+      mentions.set(entry.message, entry.mentionFallbacks);
+    }
+  }
+  prepared.ready = ready;
+  const messages = replyPayload(normal, ready.map((item) => item.message));
   if (!messages.length) {
     await settlePendingBatch(groupRef, claim, {
       cancelledIds: prepared.cancelledIds,
@@ -167,12 +192,13 @@ async function consumePendingAnnouncements({
   }
 
   try {
-    await sendReply(messages, {pendingIds: prepared.ready.map((item) => item.id)},
-      new Map(prepared.ready.filter((item) => item.type === "draw" && item.mentionFallbacks)
-        .map((item) => [item.message, item.mentionFallbacks])));
+    await sendReply(messages, {pendingIds: ready.map(item => item.id)}, mentions);
   } catch (error) {
+    const rejected = error.lineStatus >= 400 && error.lineStatus < 500 && error.lineStatus !== 408;
+    await Promise.allSettled(flights.map(entry => sailing.finish(entry, rejected ? "failed" : "unknown", clock())));
+    if (!rejected) prepared.cancelledIds.push(...flights.map(entry => entry.id).filter(Boolean));
     await failDrawClaims(prepared.drawClaims, error, new Date());
-    await settlePendingBatch(groupRef, claim, {
+    if (claim.claimed) await settlePendingBatch(groupRef, claim, {
       cancelledIds: prepared.cancelledIds,
       releasedIds: [...prepared.releasedIds, ...prepared.ready.map((item) => item.id)],
       sentAt: new Date().toISOString(),
@@ -181,17 +207,20 @@ async function consumePendingAnnouncements({
     throw error;
   }
 
-  const sentAt = new Date().toISOString();
+  const accepted = clock();
+  const sentAt = accepted.toISOString();
+  const results = await Promise.allSettled(flights.map(entry => sailing.finish(entry, "sent", accepted)));
   const sentIds = prepared.ready.map((item) => item.id);
-  await settlePendingBatch(groupRef, claim, {
+  if (claim.claimed) await settlePendingBatch(groupRef, claim, {
     sentIds,
     cancelledIds: prepared.cancelledIds,
     releasedIds: prepared.releasedIds,
     sentAt,
   });
-  const warnings = [];
+  const warnings = results.filter(r => r.status === "rejected").map(() => "sailing-settlement");
   for (const item of prepared.ready) {
     warnings.push(...await finishDownstreamState({
+      onPublished: sailing?.publish,
       db,
       item,
       drawState: prepared.drawClaims.get(item.id),

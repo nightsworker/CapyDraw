@@ -161,6 +161,9 @@ const {
   pendingGroupRef,
 } = require("./lib/linePendingAnnouncements");
 const {consumePendingAnnouncements} = require("./lib/linePendingRuntime");
+const sailing = require("./lib/sailingRuntime");
+const {enabled: sailingEnabled, rosterFor} = require("./lib/sailing");
+const {day: sailingDay, nextDay: followingDay} = require("./lib/reservePlans");
 const {buildLineErrorLog} = require("./lib/lineApiDiagnostics");
 const {sendWithDrawMentionFallback} = require("./lib/lineDrawMentions");
 const {
@@ -1482,17 +1485,46 @@ async function processLineWebhookEventWithPending(event, payload, token) {
   if (!isGroupMessage) return processLineWebhookEvent(event, payload, token);
   const collector = {replyToken: event.replyToken, messages: [], successHooks: []};
   return replyCollectorStorage.run(collector, async () => {
-    await processLineWebhookEvent(event, payload, token);
     const db = getDatabase();
-    const defaultGroupId = (await db.ref("guildDraw/lineSettings/defaultGroupId").get()).val();
+    const parsed = planWebhookEvent(event).command;
+    const system = ["departure", "reserve"].includes(parsed?.command);
+    let settings;
+    const loadSettings = async () => settings ||= (await db.ref("guildDraw/lineSettings").get()).val() || {};
+    let command;
+    if (system) {
+      try {
+        command = await sailing.command(db, await loadSettings(), event, parsed);
+        if (command.message) collector.messages.push(command.message);
+      } catch {
+        logger.error("Sailing command requires verification");
+        collector.messages.push({type: "text", text: "⚠️ 作業結果無法確認，請聯絡管理員核對。"});
+      }
+    } else await processLineWebhookEvent(event, payload, token);
+    const defaultGroupId = settings ? settings.defaultGroupId :
+      (await db.ref("guildDraw/lineSettings/defaultGroupId").get()).val();
     const outcome = await consumePendingAnnouncements({
+      sailing: {
+        command,
+        filter: async () => {
+          const config = (await loadSettings()).sailing;
+          return item => sailingEnabled(item.occurrenceDate, config);
+        },
+        prepare: async (item, key, now) => sailing.prepare(db, await loadSettings(), item, key, now),
+        finish: (entry, result, now) => sailing.finish(db, entry, result, now),
+        publish: async record => sailing.publish(db, await loadSettings(), record),
+      },
       db,
       event,
       defaultGroupId,
       normalMessages: collector.messages,
       ensurePlans: () => syncReservePlans(db.ref("guildDraw/main")),
-      renderDraw: async (record, item) => renderPendingDraw(record, item,
-        (await db.ref("guildDraw/lineBindings").get()).val() || {}, defaultGroupId),
+      renderDraw: async (record, item) => {
+        const config = (await loadSettings()).sailing;
+        const now = new Date();
+        const invite = record.date === followingDay(sailingDay(now)) && Boolean(rosterFor(record, config, now));
+        return renderPendingDraw(record, item,
+          (await db.ref("guildDraw/lineBindings").get()).val() || {}, defaultGroupId, invite);
+      },
       sendReply: (messages, diagnostics, drawMessages = new Map()) =>
         sendWithDrawMentionFallback({
           messages,
@@ -1508,6 +1540,7 @@ async function processLineWebhookEventWithPending(event, payload, token) {
       await runReplySuccessHooks(collector.successHooks);
     }
     logger.info("LINE reply-first event", {
+      settlementWarnings: outcome.warnings || [],
       eventType: event.message && event.message.type || "message",
       status: outcome.status,
       pendingCount: outcome.sentPending && outcome.sentPending.length || 0,
@@ -1605,6 +1638,8 @@ exports.sendDrawToLine = onRequest({
     json(res, 409, {ok: false, error: "這筆抽籤目前無法發送，請稍後再試。"});
     return;
   }
+  await sailing.publish(db, settingsSnapshot.val(), outcome.record)
+    .catch(() => logger.error("Manual draw sailing initialization failed"));
   json(res, 200, {
     ok: true,
     unboundMembers: outcome.unboundMembers,
@@ -1750,6 +1785,14 @@ async function getLineScheduleResponse() {
     hasDefaultGroup: Boolean(defaultGroupId),
   };
 }
+
+exports.getSailingDays = onRequest({region: REGION}, async (req, res) =>
+  withAdminRequest(req, res, ["GET"], async () => {
+    const db = getDatabase();
+    const settings = (await db.ref("guildDraw/lineSettings").get()).val() || {};
+    json(res, 200, {ok: true, enabled: settings.sailing?.enabled === true,
+      days: await sailing.view(db, settings)});
+  }));
 
 exports.getLineSchedules = onRequest({region: REGION}, async (req, res) =>
   withAdminRequest(req, res, ["GET"], async () => {
@@ -2190,6 +2233,8 @@ exports.scheduleDispatcher = onSchedule({
     return;
   }
   const bindings = bindingsSnapshot.val() || {};
+  await sailing.tick(db, settingsSnapshot.val(), now)
+    .catch(() => logger.error("Sailing dispatcher failed"));
   const groupPendingRef = pendingGroupRef(db, defaultGroupId);
   const enqueueAnnouncement = (announcement) =>
     enqueuePendingAnnouncement(groupPendingRef, announcement);
@@ -2201,6 +2246,8 @@ exports.scheduleDispatcher = onSchedule({
   );
   if (tomorrowOccurrence) {
     const result = await dispatchTomorrowDraw({
+      onPublished: record => sailing.publish(db, settingsSnapshot.val(), record, now)
+        .catch(() => logger.error("Published sailing initialization failed")),
       settings: tomorrowSettings,
       occurrence: tomorrowOccurrence,
       runRef: db.ref(`guildDraw/lineSchedules/tomorrowRuns/${tomorrowOccurrence.runKey}`),

@@ -280,6 +280,7 @@ function isTaipeiLastMinute(now) {
 }
 
 async function dispatchTomorrowDraw({
+  onPublished,
   settings,
   occurrence: suppliedOccurrence = null,
   runRef,
@@ -318,6 +319,7 @@ async function dispatchTomorrowDraw({
   }
   if (isDrawPublishedToLine(selection.record)) {
     await setTomorrowRunStatus(runRef, claim, "skipped-already-published", {now});
+    if (onPublished) await onPublished(selection.record);
     return {status: "skipped-already-published", occurrence, lookup,
       previousStatus: claim.previousStatus || null};
   }

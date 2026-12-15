@@ -403,6 +403,26 @@ Admin endpoints：`getLineSchedules`、`createLineSchedule`、`updateLineSchedul
 
 LINE 的真正 mention 要求官方帳號、接收者與所有被 mention 的使用者都在同一群組；單一訊息最多 20 個 mention。
 
+## 每日發船（預設關閉，Asia/Taipei）
+
+上線順序：先更新 lineWebhook、scheduleDispatcher、sendDrawToLine、getSailingDays，確認正常後更新 Pages（包含 reservePlans.js），請所有操作人員重新載入網站。不要讓舊 webhook 處理新型 pending。新功能不調整 Rules、不需重抽、不自動遷移。現有「明日抽籤」仍須自行設定 16:00。
+
+由 Firebase 專案管理員在私有 `guildDraw/lineSettings/sailing` 設定以下 JSON（示例 ID 與日期必須替換）。會長沿用 main/presidentMemberId，deputies 是所有副會長的 Member ID 字串陣列，不是 LINE 管理員。啟用前逐一核對會員與正式群綁定，至少一名副會長，連同會長最多 20 人；缺設定會保留發船 pending，不會假裝已通知。
+
+```json
+{"enabled":false,"startDate":"2026-12-17","deputies":["10001","10002"]}
+```
+
+選驗收後下一個尚未公告的航次作 startDate，於前一日公告前將 enabled 切為 true。已發布的隔日名單可額外指定 `seed: {date, recordId, index}`：先唯讀確認日期唯一、ID、history 陣列位置、發布時間次數與 Member ID 快照。每五分鐘僅在該日期仍為明日、航次不存在時讀此筆，索引已移動則拒絕，成功後移除 seed。若當日 16:00 排程尚未執行，既有已發布分支也可接續。未公布、舊日期或缺身分資料不匯入。一般手動發送文案不變；自動明日公告才增加指令說明，補位順序無論開關均維持純遊戲名。
+
+* 正式群公布成功後，船長可用 !發船時間 9:30（也接受 ！發船時間）。當日可用立刻、馬上、現在。14:00 整分鐘有效；不接受過去時間。通知送出前可修改，處理中或不確定時拒絕。
+* 未指定：08:00 提醒船長，12:30 移交守護天使，14:01 僅通知會長人工處理。已指定者不移交。已過日未通知不自動發船。指令與排程共用 daily transaction；舊 revision 在 Reply 前失效。
+* 發船通知 Reply 成功才建立 T0（非遊戲確認）。+8h 提醒原第四船艙，+9h 停止提醒，僅開放 LINE Bot 管理員 !補位 1 至 5。前日若跨午夜才開放則仍可操作至開放日結束，多個有效日期拒絕。網站「今日補位」下查看／更新每日發船狀態；只有補上、跳過才消耗資格。跨日確認用前日按鈕。
+* 私有 sailingDays/{日期} 保存 recordId、角色 ID、顯示名、revision、queued、flight、事件摘要、成功時間及 called。公開 main/reserveCalls/{日期} 僅保存一般補位協調 busy、called、confirmed（會員編號，不含權限及 LINE 身分），並非授權來源。網站沿用既有 transaction，平常儲存改用 update 略過協調節點。舊網站和直接寫入公開 main 的客戶端不受此協調保護。
+* 關閉 enabled 會暫停新動作，已進入發送的請求仍須完成結算。保留航次、T0、未決通知；恢復前先核對正式群、flight、busy、日期與已送紀錄。timeout、5xx、重啟留下的未決鎖須人工比對 LINE 與紀錄，勿盲目解鎖重送。回退舊程式前先停用並隔離未結案 sailing pending，避免舊 renderer 誤發。沒有強制設定 T0 的指令。
+
+成本：tick 沿用現有 settings，常態每分鐘看今天與昨天 nextDueAt，最多 2 次 get、0 寫；每月 30 天約 86,400 個純量，按 13 bytes 約 1.12 MB。無待送的一般聊天無額外 get，原 queue 內已結算航次公告保留約一天，後續 carrier 每次最多清理 8 筆。例：每天 500 個事件、平均 3 筆 × 500 bytes 額外 queue，月增約 22.5 MB。另按每天 10 次需要 40 KB 綁定的指令／通知計約 12 MB；合計約 36 MB，未含協定、重試、交易與既有 listener 的同步。不是帳單實測。
+
 ## 今日與明日補位
 
 - `reservePlanDate`、`reserveQueue` 是今日尚未處理的補位；`tomorrowReserveDate`、`tomorrowReserveQueue` 是明日預定名單。每天都重新抽一組，不延續今日剩餘順位。

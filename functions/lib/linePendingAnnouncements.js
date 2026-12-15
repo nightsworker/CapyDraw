@@ -51,7 +51,7 @@ function buildPendingAnnouncement({
   wrapperReason = null,
   warning = null,
 } = {}) {
-  if (!id || !["draw", "fixed"].includes(type) || !validLineMessage(message)) {
+  if (!id || !["draw", "fixed", "sailing"].includes(type) || !validLineMessage(message)) {
     throw new Error("Pending announcement is invalid.");
   }
   return {
@@ -190,6 +190,8 @@ async function claimPendingItem(itemRef, {eventKey, now, leaseMs} = {}) {
 }
 
 async function claimPendingBatch(groupRef, {
+  preferredId,
+  sailingFilter,
   eventId,
   maxItems,
   now = new Date(),
@@ -208,7 +210,23 @@ async function claimPendingBatch(groupRef, {
   const serverSnapshot = await groupRef.get();
   const serverValue = serverSnapshot.val();
   const serverState = serverValue && typeof serverValue === "object" ? serverValue : {};
-  const candidates = eligiblePendingItems(serverState.items, now);
+  // Only settled sailing items are disposable: the private date record owns
+  // the durable receipts. Never remove active leases or other announcement types.
+  const expired = Object.values(serverState.items || {}).filter(item =>
+    item?.type === "sailing" && ["sent", "cancelled"].includes(item.status) &&
+    Date.parse(item.sentAt || item.cancelledAt) < now.getTime() - 86400000).slice(0, 8);
+  if (expired.length) {
+    await Promise.allSettled(expired.map(item => groupRef.child("items/" + item.id)
+      .transaction(current => {
+        if (current === null) return null;
+        if (current?.type === "sailing" && ["sent", "cancelled"].includes(current.status)) return null;
+      })));
+  }
+  const eligible = eligiblePendingItems(serverState.items, now);
+  const accept = sailingFilter && eligible.some(item => item.type === "sailing") ?
+    await sailingFilter() : null;
+  const candidates = eligible.filter(item => item.type !== "sailing" || !accept || accept(item));
+  if (preferredId) candidates.sort((a, b) => Number(b.id === preferredId) - Number(a.id === preferredId));
   base.serverCandidateCount = candidates.length;
   if (serverState.events && serverState.events[eventKey]) {
     return {...base, claimed: false, reason: "duplicate-event",

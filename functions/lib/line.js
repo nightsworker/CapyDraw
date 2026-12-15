@@ -154,6 +154,9 @@ function commandResult(command, args) {
 
 function parseBotCommand(text) {
   const message = String(text || "").trim();
+  const sailing = /^(?:[!！]發船時間|!補位)(?=\s|$)/u.exec(message);
+  if (sailing) return commandResult(sailing[0] === "!補位" ? "reserve" : "departure",
+    message.slice(sailing[0].length).trim());
   if (!message) return null;
   if (!message.startsWith("!")) return null;
 
@@ -222,7 +225,7 @@ function parseAdminBindArguments(args, message) {
 
 function extractBindingCommand(text) {
   const parsed = parseBotCommand(text);
-  if (!parsed || parsed.command === "unknown" || parsed.command === "help" || parsed.command === "sync") {
+  if (!parsed || ["unknown", "help", "sync", "departure", "reserve"].includes(parsed.command)) {
     return null;
   }
   const result = {type: parsed.command};
@@ -505,7 +508,7 @@ function escapeTextV2Literal(value) {
   return String(value || "").replaceAll("{", "{{").replaceAll("}", "}}");
 }
 
-function buildDrawLineMessage(record, bindings, groupId, {useCurrentReserves = false} = {}) {
+function buildDrawLineMessage(record, bindings, groupId, {useCurrentReserves = false, sailing = false} = {}) {
   if (!record || typeof record !== "object") throw new Error("抽籤紀錄格式不正確。");
   const substitutions = {};
   const mentionFallbacks = {};
@@ -554,7 +557,8 @@ function buildDrawLineMessage(record, bindings, groupId, {useCurrentReserves = f
     ...cabinLines,
     ...(reserveLines.length ? ["", "補位順序：", ...reserveLines] : []),
     "",
-    "船長如果要指定發船時間，請提早告知我。",
+    sailing ? "🚢 明日船長可以開始使用「!發船時間」指定發船時間囉！\n\n例如：!發船時間 10:30" :
+      "船長如果要指定發船時間，請提早告知我。",
     "",
     "第四船艙的小朋友務必捐滿三張船票。",
   ];
