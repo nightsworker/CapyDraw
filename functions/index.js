@@ -1486,6 +1486,7 @@ async function processLineWebhookEventWithPending(event, payload, token) {
     const db = getDatabase();
     const defaultGroupId = (await db.ref("guildDraw/lineSettings/defaultGroupId").get()).val();
     const outcome = await consumePendingAnnouncements({
+      logSettlement: data => logger[data.recoveryRequired ? "error" : "info"]("Draw publication settlement", data),
       db,
       event,
       defaultGroupId,
@@ -1508,6 +1509,7 @@ async function processLineWebhookEventWithPending(event, payload, token) {
       await runReplySuccessHooks(collector.successHooks);
     }
     logger.info("LINE reply-first event", {
+      settlementWarnings: outcome.warnings || [],
       eventType: event.message && event.message.type || "message",
       status: outcome.status,
       pendingCount: outcome.sentPending && outcome.sentPending.length || 0,

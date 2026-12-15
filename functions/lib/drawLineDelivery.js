@@ -48,13 +48,26 @@ async function claimDrawSend(claimRef, {
       decision = {claimed: false, reason: "busy", state};
       return;
     }
-    if (state.status === "sent" && !allowRepublish) {
+    // An expired Reply lease is not proof of failure. Never replay an
+    // ambiguous Reply or overwrite a receipt awaiting DB-only recovery.
+    if (state.receipt && state.owner === "reply" && state.status === "publication-pending") {
+      decision = {claimed:false, reason:"publication-pending", state};
+      return;
+    }
+    if (!allowRepublish && state.owner === "reply" && state.status === "sending") {
+      decision = {claimed:false, reason:"unverified-reply", state};
+      return;
+    }
+    if (!allowRepublish && (state.status === "sent" || state.status === "publication-pending" ||
+        state.receipt || state.publishedCount)) {
       decision = {claimed: false, reason: "already-sent", state};
       return;
     }
-    const reuseRetryKey = ["failed", "publication-pending", "sending"].includes(state.status) &&
+    const reuseRetryKey = state.owner === owner && ["failed", "publication-pending", "sending"].includes(state.status) &&
       state.retryKey;
     const next = {
+      ...(state.receipt ? {receipt:state.receipt} : {}),
+      ...(state.publishedCount ? {publishedCount:state.publishedCount} : {}),
       recordId,
       status: "sending",
       owner: String(owner || "unknown").slice(0, 30),
@@ -80,23 +93,50 @@ async function finishDrawClaim(claimRef, claim, status, {now = new Date(), error
     ...(status === "sent" ? {sentAt: now.toISOString()} : {}),
     ...(errorType ? {errorType: String(errorType).slice(0, 80)} : {}),
   };
-  await claimRef.set(update);
+  const tx = await claimRef.transaction(current => {
+    if (current === null) return null;
+    if (current?.status !== "sending" || current.attempt !== claim.state.attempt ||
+        current.retryKey !== claim.state.retryKey) return;
+    return update;
+  });
+  if (!tx.committed || !tx.snapshot.val()) throw new Error("Stale draw claim");
   return update;
 }
 
+function roleDigest(record) {
+  const ids = record.memberIdentity || {};
+  return crypto.createHash("sha256").update(JSON.stringify([
+    record.captain,record.guardian,record.cabin4,ids.captain?.memberId,ids.guardian?.memberId,
+    ids.cabin4?.map(x => x.memberId),
+  ])).digest("hex");
+}
+
 async function markDrawPublished(recordRef, {
+  recordId, drawDate, roles, pendingId, minimumCount = 0,
   sentAt = new Date().toISOString(),
   deliveryMode = null,
   reserveSnapshot = null,
 } = {}) {
   let updated = null;
   const transaction = await recordRef.transaction((current) => {
-    if (!current || typeof current !== "object") return;
+    updated = null;
+    // null participates in server CAS (retry on stale cache); undefined aborts.
+    if (current === null) return null;
+    if (!current || current.id !== recordId || current.date !== drawDate ||
+        (roles && roles !== roleDigest(current))) return;
+    if (pendingId && current.lineReplyReceipts?.[pendingId] === sentAt &&
+        isDrawPublishedToLine(current) && Number(current.lineSendCount) >= minimumCount) {
+      updated = current;
+      return current;
+    }
+    if (pendingId && (current.lineSentAt || current.lineSendCount ||
+        current.lineReplyReceipts?.[pendingId])) return;
     updated = {
       ...current,
       lineSentAt: sentAt,
       ...(reserveSnapshot ? {lineReserves: reserveSnapshot.names, lineReserveIdentity: reserveSnapshot.identity} : {}),
-      lineSendCount: (Number(current.lineSendCount) || 0) + 1,
+      lineSendCount: Math.max((Number(current.lineSendCount) || 0) + 1, minimumCount),
+      ...(pendingId ? {lineReplyReceipts:{...current.lineReplyReceipts,[pendingId]:sentAt}} : {}),
       lastLineSendStatus: "sent",
       ...(deliveryMode ? {lastLineSendMode: String(deliveryMode).slice(0, 40)} : {}),
     };
@@ -165,6 +205,8 @@ async function sendDrawLineRecord({
   let updated;
   try {
     updated = await markDrawPublished(historyRef.child(found.key), {
+      recordId, drawDate:found.record.date, roles:roleDigest(found.record),
+      minimumCount:(claim.state.publishedCount || 0) + 1,
       sentAt: new Date().toISOString(),
       reserveSnapshot: useCurrentReserves ? {names: found.record.reserves || [],
         identity: (found.record.memberIdentity && found.record.memberIdentity.reserves) || found.record.reserves || []} :
@@ -178,6 +220,7 @@ async function sendDrawLineRecord({
     });
     throw error;
   }
+  claim.state.publishedCount = updated.lineSendCount;
   await finishDrawClaim(claimRef, claim, "sent", {now: new Date()});
   return {
     status: "sent",
@@ -188,6 +231,7 @@ async function sendDrawLineRecord({
 }
 
 module.exports = {
+  roleDigest,
   claimDrawSend,
   drawClaimKey,
   findHistoryRecord,

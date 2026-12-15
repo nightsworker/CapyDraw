@@ -265,6 +265,9 @@ async function claimPendingBatch(groupRef, {
   return {
     ...base,
     claimed: items.length > 0,
+    sentDrawIds: items.some(i => i.type === "draw") ? new Set(Object.values(serverState.items || {})
+      .filter(item => item?.type === "draw" && (item.status === "sent" || item.sentAt))
+      .map(item => item.drawRecordId)) : undefined,
     reason: items.length ? null : "lost-race",
     resultStatus,
     items,
