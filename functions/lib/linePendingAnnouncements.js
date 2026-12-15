@@ -285,6 +285,9 @@ async function claimPendingBatch(groupRef, {
   return {
     ...base,
     claimed: items.length > 0,
+    sentDrawIds: items.some(i => i.type === "draw") ? new Set(Object.values(serverState.items || {})
+      .filter(item => item?.type === "draw" && (item.status === "sent" || item.sentAt))
+      .map(item => item.drawRecordId)) : undefined,
     reason: items.length ? null : "lost-race",
     resultStatus,
     items,
@@ -295,6 +298,7 @@ async function claimPendingBatch(groupRef, {
 }
 
 async function settlePendingItem(itemRef, eventKey, {
+  reserveSnapshot,
   awaitingSettlement = false,
   sent = false,
   cancelled = false,
@@ -315,6 +319,7 @@ async function settlePendingItem(itemRef, eventKey, {
     }
     if (sent) {
       settledItem = {...current, status: "sent", claim: null, sentAt,
+        ...(reserveSnapshot ? {reserveSnapshot} : {}),
         ...(awaitingSettlement ? {awaitingSettlement:true} : {}),
         sentVia: "reply", error: null};
     } else if (cancelled) {
@@ -330,6 +335,7 @@ async function settlePendingItem(itemRef, eventKey, {
 }
 
 async function settlePendingBatch(groupRef, claim, {
+  drawSnapshots,
   unresolvedIds = [],
   sentIds = [],
   cancelledIds = [],
@@ -344,6 +350,7 @@ async function settlePendingBatch(groupRef, claim, {
   const settledItems = (await Promise.all(claim.items.map((item) =>
     settlePendingItem(groupRef.child(`items/${item.id}`), claim.eventKey, {
       sent: sent.has(item.id),
+      reserveSnapshot: drawSnapshots?.get(item.id),
       awaitingSettlement: unresolvedIds.includes(item.id),
       cancelled: cancelled.has(item.id),
       released: released.has(item.id),

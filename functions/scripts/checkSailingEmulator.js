@@ -7,6 +7,8 @@ const {initializeApp, deleteApp} = require("firebase-admin/app");
 const {getDatabase} = require("firebase-admin/database");
 const runtime = require("../lib/sailingRuntime");
 const {consumePendingAnnouncements} = require("../lib/linePendingRuntime");
+const {pendingGroupRef} = require("../lib/linePendingAnnouncements");
+const {renderPendingDraw} = require("../lib/reserveRuntime");
 const {consume} = require("../lib/reservePlans");
 const {parseBotCommand} = require("../lib/line");
 
@@ -167,10 +169,35 @@ async function main() {
       captain:snap("31")}}, when("18:04")), /不允許/u);
     assert.deepEqual(frozen.memberIdentity.reserves.map(x => x.memberId), tomorrowIds);
     assert.deepEqual((await live.child("reserveUsedPool").get()).val(), ["8", "9"]);
-    const [web, line] = await Promise.allSettled([
+    const publicFuture = mainRef.child("history/1");
+    await publicFuture.set({id:future.id, date:future.date, memberIdentity:future.memberIdentity});
+    const sendTime = when("18:05");
+    const itemRef = pendingGroupRef(a, "G").child("items/future");
+    await itemRef.set({id:"future", type:"draw", drawRecordId:future.id, status:"pending",
+      scheduledFor:sendTime.toISOString(), message:{type:"text", text:"mock"}});
+    let sends = 0;
+    const [web, line, announcement] = await Promise.allSettled([
       auth.operate(b, {action:"skipped", date, expected:"10"}, when("18:05")),
       book(a, "!補位 1", when("18:05")),
+      consumePendingAnnouncements({db:b, event:event(), defaultGroupId:"G", now:sendTime, clock:() => sendTime,
+        renderDraw:async (r, item) => renderPendingDraw(await auth.resolve(b, r, sendTime), item, {}, "G"),
+        sailing:{publish:async () => { throw Error("simulated voyage outage"); }},
+        sendReply:async () => { sends++; return {status:200}; }}),
     ]);
+    if (announcement.status === "rejected") throw announcement.reason;
+    assert.deepEqual(announcement.value.warnings, ["sailing-initialization-failed"]);
+    const voyage = runtime.dayRef(a, future.date);
+    assert.ok(!(await voyage.get()).exists());
+    const published = (await publicFuture.get()).val();
+    assert.equal(published.lineSendCount, 1);
+    const recoveries = await Promise.all([a,b].map(db =>
+      runtime.recoverPublication(db, settings, future.id, future.date, null, sendTime)));
+    assert.deepEqual(recoveries.map(r => r.status).sort(), ["created", "existing"]);
+    assert.deepEqual((await voyage.child("reserves").get()).val(), tomorrowIds);
+    assert.deepEqual((await itemRef.child("reserveSnapshot/identity").get()).val(), published.lineReserveIdentity);
+    assert.deepEqual((await publicFuture.get()).val(), published);
+    assert.equal(sends, 1);
+    console.log("PASS cross-date Reply vs reserve, failed hook, concurrent DB-only voyage recovery");
     if (web.status === "rejected") assert.match(web.reason.message, /鎖定/u);
     assert.equal(line.status, "fulfilled");
     assert.match(line.value.message.text, /Test11/u);
@@ -187,7 +214,7 @@ async function main() {
     console.log("Live bytes", Buffer.byteLength(JSON.stringify((await live.get()).val())));
     const manualTime = new Date("2026-12-20T16:30:00+08:00");
     const checkTime = new Date("2026-12-20T17:00:00+08:00");
-    await runtime.publish(a, settings, future, checkTime);
+    await runtime.publish(a, settings, published, checkTime);
     const manual = {date:future.date, action:"manual", reason:"fixture", time:+manualTime};
     const plan = await admin.manage(b, settings, manual, "tester", checkTime);
     await admin.manage(a, settings, {...manual, token:plan.token}, "tester", checkTime);

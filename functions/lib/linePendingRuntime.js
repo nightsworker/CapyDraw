@@ -6,11 +6,13 @@ const {
   drawClaimKey,
   findHistoryRecord,
   finishDrawClaim,
-  markDrawPublished,
+  listHistoryEntries,
 } = require("./drawLineDelivery");
+const {saveReceipt, settleReceipt, report} = require("./drawReplySettlement");
 const {
   claimPendingBatch,
   isPendingCarrierEvent,
+  pendingGroupKey,
   pendingGroupRef,
   settlePendingBatch,
   webhookEventId,
@@ -32,7 +34,7 @@ function replyPayload(normalMessages, pendingMessages) {
   return [...normal, ...pending].slice(0, 5);
 }
 
-async function prepareClaimedPending({claim, historyRef, drawClaimsRef, now, renderDraw}) {
+async function prepareClaimedPending({claim, historyRef, drawClaimsRef, now, renderDraw, logSettlement}) {
   const ready = [];
   const cancelledIds = [];
   const releasedIds = [];
@@ -50,7 +52,8 @@ async function prepareClaimedPending({claim, historyRef, drawClaimsRef, now, ren
       historyLoaded = true;
     }
     const found = findHistoryRecord(historyValue, item.drawRecordId);
-    if (!found || isDrawPublishedToLine(found.record)) {
+    if (!found || isDrawPublishedToLine(found.record) || claim.sentDrawIds?.has(item.drawRecordId) ||
+        listHistoryEntries(historyValue).filter(x => x.record?.id === item.drawRecordId).length !== 1) {
       cancelledIds.push(item.id);
       continue;
     }
@@ -62,36 +65,43 @@ async function prepareClaimedPending({claim, historyRef, drawClaimsRef, now, ren
       now,
     });
     if (!drawClaim.claimed) {
-      if (drawClaim.reason === "already-sent") cancelledIds.push(item.id);
+      if (["publication-pending","unverified-reply"].includes(drawClaim.reason)) {
+        report(logSettlement,{recordId:found.record.id,drawDate:found.record.date,pendingId:item.id},
+          "claim",false,drawClaim.reason);
+        cancelledIds.push(item.id);
+      } else if (drawClaim.reason === "already-sent") cancelledIds.push(item.id);
       else releasedIds.push(item.id);
       continue;
     }
-    drawClaims.set(item.id, {claim: drawClaim, recordRef: historyRef.child(found.key)});
+    const claimRef = drawClaimsRef.child(drawClaimKey(item.drawRecordId));
     try {
       ready.push(renderDraw ? await renderDraw(found.record, item) : item);
+      drawClaims.set(item.id, {claim:drawClaim, claimRef, record:found.record, recordRef:historyRef.child(found.key)});
     } catch {
-      drawClaims.delete(item.id);
-      await finishDrawClaim(drawClaimsRef.child(drawClaimKey(item.drawRecordId)), drawClaim, "failed",
-        {now, errorType: "draw-render-failed"});
+      // No request left this process. A safe render retry must not look
+      // like a crashed invocation with unknown LINE delivery.
+      await finishDrawClaim(claimRef,drawClaim,"failed",{now,errorType:"draw-render-failed"});
       releasedIds.push(item.id);
     }
   }
   return {ready, cancelledIds, releasedIds, drawClaims};
 }
 
-async function finishDownstreamState({db, item, drawState, sentAt, onPublished}) {
+async function finishDownstreamState({db, item, drawState, sentAt, logSettlement, onPublished}) {
   const warnings = [];
   if (item.type === "draw" && drawState) {
     try {
-      const published = await markDrawPublished(drawState.recordRef, {
-        sentAt, deliveryMode: "reply", reserveSnapshot: item.reserveSnapshot || null,
-      });
-      await finishDrawClaim(drawState.claimRef, drawState.claim, "sent", {
-        now: new Date(sentAt),
-      });
-      if (onPublished) await onPublished(published);
-    } catch (error) {
-      warnings.push(String(error && (error.code || error.name) || "publication-failed").slice(0, 80));
+      if (!drawState.saved) drawState.saved = await saveReceipt(drawState,item,sentAt,logSettlement);
+      const published = await settleReceipt(drawState,logSettlement);
+      try {
+        if (onPublished) await onPublished(published);
+      } catch {
+        report(logSettlement,drawState.receipt,"sailing",false,"sailing-initialization-failed");
+        warnings.push("sailing-initialization-failed");
+      }
+    } catch {
+      if (!drawState.saved) report(logSettlement,drawState.receipt,"receipt",false,"receipt-retry-failed");
+      warnings.push("publication-failed");
     }
   }
   if (item.runPath) {
@@ -126,6 +136,7 @@ async function failDrawClaims(drawClaims, error, now = new Date()) {
 }
 
 async function consumePendingAnnouncements({
+  logSettlement,
   db,
   event,
   defaultGroupId,
@@ -164,11 +175,7 @@ async function consumePendingAnnouncements({
   const historyRef = hasDraw ? db.ref("guildDraw/main/history") : null;
   if (ensurePlans && hasDraw) await ensurePlans();
   const drawClaimsRef = db.ref("guildDraw/lineSchedules/drawClaims");
-  const prepared = await prepareClaimedPending({claim, historyRef, drawClaimsRef, now, renderDraw});
-  for (const [itemId, value] of prepared.drawClaims.entries()) {
-    value.claimRef = drawClaimsRef.child(drawClaimKey(
-      prepared.ready.find((item) => item.id === itemId).drawRecordId));
-  }
+  const prepared = await prepareClaimedPending({claim, historyRef, drawClaimsRef, now, renderDraw, logSettlement});
   const flights = sailing?.command?.date ? [sailing.command] : [];
   const mentions = new Map(flights.map(entry => [entry.message, entry.mentionFallbacks]));
   const ready = [];
@@ -216,27 +223,56 @@ async function consumePendingAnnouncements({
 
   const accepted = clock();
   const sentAt = accepted.toISOString();
+  for (const item of prepared.ready) {
+    const state = prepared.drawClaims.get(item.id);
+    if (!state) continue;
+    state.group = pendingGroupKey(defaultGroupId);
+    try {
+      state.saved = await saveReceipt(state,item,sentAt,logSettlement);
+    } catch {
+      report(logSettlement,state.receipt,"receipt",false,"receipt-write-failed");
+    }
+  }
   const results = await Promise.allSettled(flights.map(entry => sailing.finish(entry, "sent", accepted)));
   await Promise.allSettled(results.map((r, i) => r.status === "rejected" ?
     sailing.receipt?.(flights[i], accepted) : null));
   const sentIds = prepared.ready.map((item) => item.id);
-  if (claim.claimed) await settlePendingBatch(groupRef, claim, {
-    unresolvedIds: flights.filter((entry, i) => entry.id && results[i].status === "rejected")
-      .map(entry => entry.id),
-    sentIds,
-    cancelledIds: prepared.cancelledIds,
-    releasedIds: prepared.releasedIds,
-    sentAt,
-  });
   const warnings = results.filter(r => r.status === "rejected").map(() => "sailing-settlement");
-  for (const item of prepared.ready) {
-    warnings.push(...await finishDownstreamState({
-      onPublished: sailing?.publish,
-      db,
-      item,
-      drawState: prepared.drawClaims.get(item.id),
+  try {
+    const settled = claim.claimed && await settlePendingBatch(groupRef, claim, {
+      drawSnapshots: new Map(prepared.ready.filter(item => item.type === "draw")
+        .map(item => [item.id, item.reserveSnapshot])),
+      unresolvedIds: flights.filter((entry, i) => entry.id && results[i].status === "rejected")
+        .map(entry => entry.id),
+      sentIds,
+      cancelledIds: prepared.cancelledIds,
+      releasedIds: prepared.releasedIds,
       sentAt,
-    }));
+    });
+    for (const [id,state] of prepared.drawClaims) {
+      if (!settled?.settledItems.some(x => x.id === id && x.status === "sent")) {
+        warnings.push("pending-not-committed");
+        report(logSettlement,state.receipt,"pending",false,"pending-not-committed");
+      }
+    }
+  } catch (error) {
+    if (!prepared.drawClaims.size) throw error;
+    warnings.push("pending-settlement-failed");
+    for (const state of prepared.drawClaims.values()) {
+      report(logSettlement,state.receipt,"pending",false,"pending-write-failed");
+    }
+  }
+  for (const item of prepared.ready) {
+    const drawState = prepared.drawClaims.get(item.id);
+    try {
+      warnings.push(...await finishDownstreamState({
+        db,item,drawState,sentAt,logSettlement,onPublished:sailing?.publish,
+      }));
+    } catch (error) {
+      if (!prepared.drawClaims.size) throw error;
+      warnings.push("run-update-failed");
+      if (drawState) report(logSettlement,drawState.receipt,"run",false,"run-update-failed");
+    }
   }
   return {
     status: sentIds.length ? "sent-via-reply" : "normal-only",

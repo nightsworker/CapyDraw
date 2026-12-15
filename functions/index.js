@@ -1526,6 +1526,7 @@ async function processLineWebhookEventWithPending(event, payload, token) {
         }),
         publish: async record => sailing.publish(db, await loadSettings(), record),
       },
+      logSettlement: data => logger[data.recoveryRequired ? "error" : "info"]("Draw publication settlement", data),
       db,
       event,
       defaultGroupId,
@@ -1837,7 +1838,10 @@ exports.manageSailing = onRequest({region: REGION}, async (req, res) =>
     } else {
       authority.check(settings.privateReserve === true &&
         (await db.ref("guildDraw/reserveAuthority/live/version").get()).val() === 1, "補位尚未遷移。");
-      if (input.action === "inputs") {
+      if (input.action === "recoverPublication") {
+        result = await sailing.recoverPublication(db, settings, validateBackfillRecordId(input.recordId),
+          input.date, data => logger[data.recoveryRequired ? "error" : "info"]("Draw publication settlement", data));
+      } else if (input.action === "inputs") {
         result = await authority.reviewInputs(db, input.fingerprint);
       } else if (["sync", "refresh", "filled", "skipped"].includes(input.action)) {
         const date = input.date || sailingDay();
@@ -2316,7 +2320,7 @@ exports.scheduleDispatcher = onSchedule({
   if (tomorrowOccurrence && !policy.blocked) {
     const result = await dispatchTomorrowDraw({
       resolveReserves: policy.privateReserve ? record => authority.resolve(db, record, now) : null,
-      onPublished: record => sailing.publish(db, policy, record, now)
+      onPublished: record => sailing.publish(db, policy, record, now, {requireClaim:true})
         .catch(() => logger.error("Published sailing initialization failed")),
       settings: tomorrowSettings,
       occurrence: tomorrowOccurrence,

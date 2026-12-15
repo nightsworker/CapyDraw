@@ -7,6 +7,8 @@ const {advance, at, due, enabled, fromDraw, hm, remaining, setTime, settle, unav
 const {bindingMap, render} = require("./sailingMessages");
 const {closeAt, validDate} = require("./sailing");
 const authority = require("./reserveAuthority");
+const {drawClaimKey, roleDigest} = require("./drawLineDelivery");
+const {retrySettlement, report} = require("./drawReplySettlement");
 const {buildPendingAnnouncement, enqueuePendingAnnouncement, pendingGroupRef,
   pendingGroupKey, pendingEventKey, webhookEventId} = require("./linePendingAnnouncements");
 
@@ -56,9 +58,34 @@ async function change(ref, fn) {
   return {value, state: tx.snapshot.val()};
 }
 
-async function publish(db, settings, record, now = new Date()) {
+async function matchesGroup(db, settings, receipt) {
+  if (receipt.group) return receipt.group === pendingGroupKey(settings.defaultGroupId);
+  // Earlier hotfix receipts have no group hash. Require matching private delivery evidence.
+  if (!/^[\w-]+$/u.test(receipt.pendingId)) return false;
+  const item = await read(pendingGroupRef(db, settings.defaultGroupId).child("items/" + receipt.pendingId));
+  return item?.type === "draw" && item.status === "sent" && item.drawRecordId === receipt.recordId &&
+    item.sentAt === receipt.sentAt && item.sentVia === "reply";
+}
+
+async function publish(db, settings, record, now = new Date(), {requireClaim = false} = {}) {
   const initial = fromDraw(record, settings.sailing, now);
-  if (!initial || !settings.defaultGroupId) return;
+  if (!initial || !settings.defaultGroupId || settings.privateReserve === false) return;
+  initial.group = pendingGroupKey(settings.defaultGroupId);
+  // The dispatcher can observe history before the Reply claim is committed.
+  const claim = await read(db.ref("guildDraw/lineSchedules/drawClaims/" + drawClaimKey(record.id)));
+  if (requireClaim || claim || record.lineReplyReceipts || record.lastLineSendMode === "reply") {
+    authority.check(claim?.status === "sent" && claim.recordId === record.id &&
+      ["manual", "reply"].includes(claim.owner), "抽籤公告尚未完成結算。");
+    if (claim.owner === "reply") {
+      const r = claim.receipt;
+      authority.check(r?.recordId === record.id && r.drawDate === record.date &&
+        await matchesGroup(db, settings, r) && r.sentAt === record.lineSentAt &&
+        r.roles === roleDigest(record) && record.lineReplyReceipts?.[r.pendingId] === r.sentAt &&
+        Number(record.lineSendCount) >= r.minimumCount &&
+        (!r.reserveSnapshot || JSON.stringify((r.reserveSnapshot.identity || []).map(x => x.memberId)) ===
+          JSON.stringify(initial.reserves)), "私有送達收據與公告不符。");
+    }
+  }
   if (settings.privateReserve) {
     const ref = authority.base(db, settings);
     const [frozen, stored] = await Promise.all([
@@ -68,15 +95,38 @@ async function publish(db, settings, record, now = new Date()) {
       JSON.stringify(frozen || []) === JSON.stringify(initial.reserves),
     "已公布補位與私有名單不符。");
   }
-  initial.group = pendingGroupKey(settings.defaultGroupId);
   initial.nextDueAt = nextDue(initial);
-  await dayRef(db, initial.date).transaction(old => {
-    if (!old) return initial;
-    if (old.recordId !== initial.recordId || old.group !== initial.group) {
-      return {...old, issue: "公告或正式群組已變更，請人工核對", nextDueAt: 0,
-        status: "NEEDS_MANUAL_INTERVENTION"};
-    }
+  const tx = await dayRef(db, initial.date).transaction(old => old ? undefined : initial);
+  const existing = tx.snapshot.val();
+  authority.check(existing?.recordId === initial.recordId && existing.group === initial.group,
+    "既有航次與公告不符，請人工核對。");
+  return tx.committed ? "created" : "existing";
+}
+
+async function recoverPublication(db, settings, recordId, date, log, now = new Date()) {
+  authority.check(recordId && settings.privateReserve === true && settings.defaultGroupId &&
+    validDate(date) && enabled(date, settings.sailing) &&
+    [day(now), nextDay(day(now))].includes(date), "航次尚未啟用或日期不符。");
+  let status;
+  let receipt;
+  await retrySettlement(db, recordId, log, {
+    verifyReceipt: async r => {
+      authority.check(r.drawDate === date && await matchesGroup(db, settings, r),
+        "送達日期或正式群組不符。");
+      receipt = r;
+    },
+    onPublished: async record => {
+      try {
+        status = await publish(db, settings, record, now, {requireClaim:true});
+        authority.check(status, "航次資料不完整。");
+        report(log, receipt, "sailing", true);
+      } catch (error) {
+        report(log, receipt, "sailing", false, "sailing-initialization-failed");
+        throw error;
+      }
+    },
   });
+  return {status};
 }
 
 function active(s, settings) {
@@ -373,4 +423,4 @@ async function view(db, settings, now = new Date(), date) {
   }));
 }
 
-module.exports = {command, finish, prepare, publish, tick, view, change, dayRef, nextDue};
+module.exports = {command, finish, prepare, publish, recoverPublication, tick, view, change, dayRef, nextDue};
