@@ -67,7 +67,14 @@ async function prepareClaimedPending({claim, historyRef, drawClaimsRef, now, ren
       continue;
     }
     drawClaims.set(item.id, {claim: drawClaim, recordRef: historyRef.child(found.key)});
-    ready.push(renderDraw ? await renderDraw(found.record, item) : item);
+    try {
+      ready.push(renderDraw ? await renderDraw(found.record, item) : item);
+    } catch {
+      drawClaims.delete(item.id);
+      await finishDrawClaim(drawClaimsRef.child(drawClaimKey(item.drawRecordId)), drawClaim, "failed",
+        {now, errorType: "draw-render-failed"});
+      releasedIds.push(item.id);
+    }
   }
   return {ready, cancelledIds, releasedIds, drawClaims};
 }
@@ -210,8 +217,12 @@ async function consumePendingAnnouncements({
   const accepted = clock();
   const sentAt = accepted.toISOString();
   const results = await Promise.allSettled(flights.map(entry => sailing.finish(entry, "sent", accepted)));
+  await Promise.allSettled(results.map((r, i) => r.status === "rejected" ?
+    sailing.receipt?.(flights[i], accepted) : null));
   const sentIds = prepared.ready.map((item) => item.id);
   if (claim.claimed) await settlePendingBatch(groupRef, claim, {
+    unresolvedIds: flights.filter((entry, i) => entry.id && results[i].status === "rejected")
+      .map(entry => entry.id),
     sentIds,
     cancelledIds: prepared.cancelledIds,
     releasedIds: prepared.releasedIds,

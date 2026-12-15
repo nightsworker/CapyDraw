@@ -232,7 +232,11 @@
         <h3>今日補位</h3>
         <div id="reservePanel" class="current-result"></div>
         <div id="sailingAdmin" hidden>
+          <label for="voyageDate">查詢航次日期（空白顯示昨日、今日、明日）</label>
+          <input type="date" id="voyageDate">
           <button id="sailingRefresh" class="btn secondary small requires-line-admin">查看／更新每日發船狀態</button>
+          <button id="officerSetup" class="btn secondary small requires-line-admin">核對會長／設定副會長</button>
+          <button id="reserveReview" class="btn secondary small requires-line-admin">補位遷移／資格差異預覽</button>
           <div id="sailingStatus" class="current-result"></div>
         </div>
         <div class="draw-row"><h3>明日預定補位</h3><button class="btn secondary requires-auth" id="refreshTomorrowReservesBtn">刷新明日</button></div>
@@ -709,6 +713,8 @@
     let lineBindingsCache = [];
     let lineGroupsCache = [];
     let lineAdminAuthorized = false;
+    let privateReserve = false;
+    let reserveProjection = null;
     let lineAdminSaving = false;
     let lineSchedulesCache = [];
     let tomorrowAutomationCache = { enabled: false, time: "21:00" };
@@ -892,6 +898,7 @@
     }
 
     function fillReserves(working, record = null) {
+      if (privateReserve) return;
       ReservePlans.ensure(working, {pick: randomIndex});
       const date = record ? record.date : working.reservePlanDate;
       if ([working.reservePlanDate, working.tomorrowReserveDate].includes(date)) {
@@ -1048,11 +1055,15 @@
     async function saveCloud(nextState = state) {
       if (!cloudReady || !dbRef) throw new Error("Firebase 尚未連線，請確認 Realtime Database 設定。");
       const normalized = normalizeState(nextState);
-      ReservePlans.ensure(normalized, {pick: randomIndex});
+      if (privateReserve) applyReserveProjection(normalized);
+      else ReservePlans.ensure(normalized, {pick: randomIndex});
       assertIdentityStateWritable(normalized);
       // LINE may acquire a reserve lock between this render and a full website save.
       // Leave the coordination child untouched, even for stale clients.
       const {reserveCalls: _calls, ...changes} = normalized;
+      if (privateReserve) {
+        for (const key of Object.keys(changes)) if (/^(reserve|tomorrowReserve)/.test(key)) delete changes[key];
+      }
       await dbRef.update(changes);
     }
 
@@ -1060,7 +1071,8 @@
       if (!cloudReady || !dbRef) return state;
       const snap = await dbRef.once("value");
       state = normalizeState(snap.val());
-      ReservePlans.ensure(state, {pick: randomIndex});
+      if (privateReserve) applyReserveProjection(state);
+      else ReservePlans.ensure(state, {pick: randomIndex});
       return state;
     }
 
@@ -1295,7 +1307,8 @@
         try {
           if (!isUnlocked) throw new Error("請先解鎖操作。");
           if (!confirm(`確定跳過 ${displayMemberReference(expected)}？此人將放棄本次機會，由下一位遞補。`)) return;
-          await mutateReservePlans(working => ReservePlans.skip(working, {expected, pick: randomIndex}));
+          await mutateReservePlans(working => ReservePlans.skip(working, {expected, pick: randomIndex}),
+            {action:"skipped", date:today, expected});
           setMessage("reserveMessage", "已記錄跳過並移入已補過池；今日未補抽新人，明日名單不受影響。", "ok");
         } catch (error) { setMessage("reserveMessage", error.message, "danger"); }
       });
@@ -1305,7 +1318,8 @@
         try {
           if (!isUnlocked) throw new Error("請先解鎖操作。");
           if (!confirm(`確定由 ${displayMemberReference(expected)} 補上${replaced ? `，替補 ${replaced}` : "（未指定對象）"}？`)) return;
-          await mutateReservePlans(working => ReservePlans.consume(working, {expected, replaced, pick: randomIndex}));
+          await mutateReservePlans(working => ReservePlans.consume(working, {expected, replaced, pick: randomIndex}),
+            {action:"filled", date:today, expected, replaced});
           setMessage("reserveMessage", "已記錄補上並移入已補過池；今日未補抽新人，明日名單不受影響。", "ok");
         } catch (error) { setMessage("reserveMessage", error.message, "danger"); }
       });
@@ -1315,9 +1329,39 @@
       return ReservePlans.consume(working, {replaced, pick: randomIndex});
     }
 
-    async function mutateReservePlans(action) {
+    async function privatePlan(body, target = state) {
+      const {projection} = await callLineAdminFunction("manageSailing", {body});
+      reserveProjection = {reserveQueue:[], tomorrowReserveQueue:[], reserveUses:[],
+        reserveOriginalQueue:[], tomorrowReserveOriginalQueue:[],
+        reservePool:[], reserveUsedPool:[], ...projection};
+      applyReserveProjection(target);
+    }
+
+    function applyReserveProjection(target) {
+      if (!privateReserve || !reserveProjection) return;
+      Object.assign(target, clone(reserveProjection));
+      for (const record of target.history) {
+        const ids = record.date === target.reservePlanDate ? target.reserveOriginalQueue :
+          record.date === target.tomorrowReserveDate ? target.tomorrowReserveOriginalQueue : null;
+        if (!ids || !record.memberIdentity) continue;
+        record.memberIdentity.reserves = ids.map(id => createHistoryMemberSnapshot(target.members[id]));
+        record.reserves = ids.map(id => legacyPlayerNameForReference(id, target));
+        const uses = target.reserveUses.filter(use => use.date === record.date);
+        record.reserveUses = uses;
+        record.reserveRemaining = (record.date === target.reservePlanDate ?
+          target.reserveQueue : target.tomorrowReserveQueue).map(id => legacyPlayerNameForReference(id, target));
+      }
+    }
+
+    async function mutateReservePlans(action, request) {
       if (!isUnlocked) throw new Error("請先解鎖操作。");
       if (!cloudReady || !dbRef) throw new Error("Firebase 尚未連線。");
+      await checkReserveMode();
+      if (privateReserve) {
+        await privatePlan(request);
+        render();
+        return [];
+      }
       let result;
       const transaction = await dbRef.transaction(current => {
         if (current === null) return null;
@@ -1747,12 +1791,28 @@
       return payload;
     }
 
+    async function checkReserveMode() {
+      const response = await fetch(FUNCTIONS_BASE + "/getReserveMode", {cache:"no-store"});
+      if (!response.ok) throw Error("無法核對補位模式，請稍後再試。");
+      const result = await response.json();
+      if (typeof result.privateReserve !== "boolean") throw Error("補位模式無效。");
+      privateReserve = result.privateReserve;
+      if (privateReserve && (!firebaseUser || !lineAdminAuthorized)) throw Error("請先以 Google 管理員登入。");
+    }
+
     async function showSailingDays() {
       const box = $("sailingStatus");
       const user = firebaseUser;
       if (!user || !lineAdminAuthorized || !isUnlocked) return;
       try {
-        const {days, enabled} = await callLineAdminFunction("getSailingDays", {method: "GET"});
+        const date = $("voyageDate").value;
+        const {days, enabled, privateReserve: migrated} = await callLineAdminFunction(
+          "getSailingDays" + (date ? "?date=" + encodeURIComponent(date) : ""), {method: "GET"});
+        privateReserve = migrated;
+        if (privateReserve) {
+          await privatePlan({action:"sync"});
+          renderReserveControls();
+        }
         if (user !== firebaseUser || !lineAdminAuthorized || !isUnlocked) return;
         const time = ms => ms ? new Date(ms).toLocaleString("zh-TW", {timeZone: "Asia/Taipei"}) : "—";
         box.textContent = enabled ? "每日發船（台灣時間）" : "自動化已關閉";
@@ -1760,7 +1820,7 @@
           const panel = document.createElement("div");
           panel.className = "result-line";
           panel.style.whiteSpace = "pre-line";
-          const confirmed = state.reserveCalls?.[s.date]?.confirmed || {};
+          const confirmed = s.confirmed || {};
           const pending = s.reserves.filter(id => !confirmed["m" + id]);
           panel.textContent = [
             s.date + " ｜ " + s.status + " " + s.issue,
@@ -1775,6 +1835,7 @@
                 (s.called.includes(id) ? " 待確認" : " 剩餘"))),
           ].join("\n");
           box.append(panel);
+          if (privateReserve) renderSailingActions(box, s, time);
           const expected = pending[0];
           if (s.date !== ReservePlans.nextDay(todayString(), -1) || !s.called.includes(expected)) continue;
           for (const [action, label] of [["filled", "補上"], ["skipped", "跳過"]]) {
@@ -1785,7 +1846,7 @@
               if (!lineAdminAuthorized || !confirm(button.textContent + "？")) return;
               try {
                 await mutateReservePlans(working => ReservePlans.consume(working,
-                  {previousDate: s.date, expected, action, pick: randomIndex}));
+                  {previousDate: s.date, expected, action, pick: randomIndex}), {date:s.date, expected, action});
                 await showSailingDays();
               } catch (err) { box.textContent = err.message; }
             };
@@ -1795,6 +1856,87 @@
       } catch (err) { box.textContent = err.message; }
     }
     $("sailingRefresh").addEventListener("click", showSailingDays);
+    $("reserveReview").onclick = async () => {
+      try {
+        const {privateReserve: active} = await callLineAdminFunction("getSailingDays", {method:"GET"});
+        const body = {action:active ? "inputs" : "migrate"};
+        const report = await callLineAdminFunction("manageSailing", {body});
+        if (report.existing) return alert("已有私有資料，請核對後再切換。");
+        const summary = active ? "異動會員編號：" + report.changed.join(", ") +
+          "\n異動設定：" + report.settings.join(", ") + "\n請先核對會員與排除設定。" :
+          "僅在已停止舊網站寫入且完成備份後遷移。\n池成員：" + report.pool +
+          "，使用紀錄：" + report.uses + "，名單：" + report.records;
+        if (!confirm(summary + "\n指紋：" + report.fingerprint + "\n是否繼續？") ||
+            !confirm(active ? "確定更新私有補位規劃資格？" : "確定建立私有補位快照？不會自動啟用。")) return;
+        await callLineAdminFunction("manageSailing", {body:{...body,fingerprint:report.fingerprint}});
+        alert("已完成，請核對資料。");
+      } catch (err) { alert(err.message); }
+    };
+    $("officerSetup").onclick = async () => {
+      try {
+        const {deputies} = await callLineAdminFunction("getSailingDays", {method:"GET"});
+        const raw = prompt("輸入全部副會長 Member ID（逗號分隔），下一步核對名單", deputies.join(","));
+        if (raw === null) return;
+        const body = {action:"officers", ids:raw.split(",").map(x => x.trim()).filter(Boolean)};
+        const {list} = await callLineAdminFunction("manageSailing", {body});
+        const summary = list.map((m,i) => [i ? "副會長" : "會長", m.name, "#" + m.id,
+          m.active ? "啟用" : "停用", m.bound ? "已綁定" : "未綁定", m.duplicate ? "重複綁定" : ""].join(" ")).join("\n");
+        if (!confirm(summary + "\n確定儲存這份副會長名單？")) return;
+        await callLineAdminFunction("manageSailing", {body:{...body, commit:true}});
+        alert("已儲存副會長名單。");
+      } catch (err) { alert(err.message); }
+    };
+
+    function renderSailingActions(box, s, time) {
+      const f = s.flight;
+      if (f) {
+        const detail = document.createElement("div");
+        detail.className = "hint";
+        detail.textContent = ["待核對", f.kind, "key: " + f.key, "版本 " + f.revision,
+          time(f.startedAt), "公告 " + (f.pendingId || "指令回覆"), f.outcome,
+          f.active ? "執行保護中" : "已過保護期", ...(f.ids || []).map(id => displayMemberReference(id))].join(" ｜ ");
+        box.append(detail);
+      }
+      function action(label, name) {
+        const btn = document.createElement("button");
+        btn.className = "btn secondary small requires-line-admin";
+        btn.textContent = label;
+        btn.disabled = Boolean(f?.active);
+        btn.onclick = async () => {
+          try {
+            if (name === "hold") return alert("保持鎖定，未修改資料。");
+            const body = {date:s.date, action:name, key:f?.key || s.repair, revision:f?.revision};
+            if (name === "manual" || name === "sent") {
+              const raw = prompt(name === "manual" ? "實際發船時間（台灣）YYYY-MM-DD HH:mm" :
+                "依據送達證據輸入台灣時間 YYYY-MM-DD HH:mm:ss.SSS",
+                f?.acceptedAt ? new Date(f.acceptedAt + 28800000).toISOString().slice(0,23).replace("T"," ") : s.date + " ");
+              if (!raw) return;
+              if (!/^\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d(?:\.\d{3})?)?$/.test(raw)) throw Error("時間格式不符");
+              body.time = Date.parse(raw.replace(" ","T") + "+08:00");
+            }
+            body.reason = prompt("操作原因／送達證據（請勿填入 Token）");
+            if (!body.reason) return;
+            const preview = await callLineAdminFunction("manageSailing", {body});
+            const summary = [s.date, label, preview.status, "T0：" + time(preview.t0),
+              "四艙提醒：" + time(preview.remindAt), "補位開放：" + time(preview.openAt),
+              body.reason, "確認以上資料？"].join("\n");
+            if (!confirm(summary) || !confirm("再次確認「" + label + "」？此操作會留下稽核紀錄。")) return;
+            await callLineAdminFunction("manageSailing", {body:{...body, token:preview.token}});
+            await showSailingDays();
+          } catch (err) { alert(err.message); }
+        };
+        box.append(btn);
+      }
+      if (s.repair) action("完成原結算同步", "resume");
+      else if (f) {
+        action("確認已送達", "sent");
+        action("確認未送達，恢復可重試", "failed");
+        action("暫不處理，保持鎖定", "hold");
+      } else if (!s.completedAt) {
+        if (s.t0) action("手動結航", "close");
+        else if (s.status === "NEEDS_MANUAL_INTERVENTION") action("人工確認已發船", "manual");
+      }
+    }
 
     async function backfillLegacyLinePublication(recordId) {
       const record = state.history.find(item => item.id === recordId);
@@ -1977,6 +2119,11 @@
       try {
         const result = await callLineAdminFunction("getLineBindings", { method: "GET" });
         lineAdminAuthorized = true;
+        privateReserve = result.privateReserve === true;
+        if (privateReserve) {
+          await privatePlan({action:"sync"});
+          renderReserveControls();
+        }
         lineBindingsCache = Array.isArray(result.members) ? result.members : [];
         renderLineBindings();
         renderScheduleMemberOptions();
@@ -2967,7 +3114,7 @@
       $("refreshReservesBtn").addEventListener("click", async () => {
         const date = $("drawDate").value || todayString();
         try {
-          const removed = await mutateReservePlans(working => refreshReserves(working, date));
+          const removed = await mutateReservePlans(working => refreshReserves(working, date), {action:"refresh", date});
           const queue = date === state.reservePlanDate ? state.reserveQueue : state.tomorrowReserveQueue;
           const removedText = removed.length ? `已剔除 ${removed.map(ref => displayMemberReference(ref)).join("、")}；` : "無需剔除；";
           setMessage("reserveMessage", `已依 ${date} 刷新，${removedText}目前 ${queue.length} / 5 人。`, queue.length === 5 ? "ok" : "warn");
@@ -2976,14 +3123,16 @@
 
       $("refreshTomorrowReservesBtn").addEventListener("click", async () => {
         try {
-          await mutateReservePlans(working => ReservePlans.refresh(working, working.tomorrowReserveDate, {pick: randomIndex}));
+          await mutateReservePlans(working => ReservePlans.refresh(working, working.tomorrowReserveDate, {pick: randomIndex}),
+            {action:"refresh", date:state.tomorrowReserveDate});
           setMessage("reserveMessage", `已更新明日預定名單，目前 ${state.tomorrowReserveQueue.length} / 5 人。`, state.tomorrowReserveQueue.length === 5 ? "ok" : "warn");
         } catch (error) { setMessage("reserveMessage", error.message, "danger"); }
       });
 
       $("fillReservesBtn").addEventListener("click", async () => {
         try {
-          await mutateReservePlans(working => ReservePlans.refresh(working, working.reservePlanDate, {pick: randomIndex}));
+          await mutateReservePlans(working => ReservePlans.refresh(working, working.reservePlanDate, {pick: randomIndex}),
+            {action:"refresh", date:state.reservePlanDate});
           setMessage("reserveMessage", `今日補位名單目前 ${state.reserveQueue.length} 人。`, state.reserveQueue.length === 5 ? "ok" : "warn");
         } catch (error) { setMessage("reserveMessage", error.message, "danger"); }
       });
@@ -2991,6 +3140,7 @@
       $("drawBtn").addEventListener("click", async () => {
         const date = $("drawDate").value || todayString();
         try {
+          await checkReserveMode();
           await refreshFromCloud();
           const hasExisting = state.history.some(record => record.date === date);
           const allowOverwrite = hasExisting ? confirm(`${date} 已經抽過了。要覆蓋這一天的結果嗎？\n\n覆蓋前會先把原本當天扣掉的名單補回池子。`) : false;
@@ -3003,6 +3153,10 @@
           const working = clone(state);
           const result = buildDrawResult(working, date, allowOverwrite);
           if (result.cancelled) return;
+          if (privateReserve) {
+            const {id, cabin4, memberIdentity} = result.record;
+            await privatePlan({action:"sync", record:{id,date,cabin4,memberIdentity}}, working);
+          }
           state = normalizeState(working);
           await saveCloud(state);
           setCurrentRecord(result.record);
@@ -3060,6 +3214,7 @@
       });
 
       $("resetPoolsBtn").addEventListener("click", async () => {
+        if (privateReserve) return alert("已啟用私有補位池，禁止重置全部池子。");
         if (!confirm("確定要重置所有池子嗎？歷史紀錄會保留，但抽籤池會重新洗牌補滿。")) return;
         try {
           await refreshFromCloud();
@@ -3177,6 +3332,7 @@
             return;
           }
           state = normalizeState(val);
+          applyReserveProjection(state);
           selectedHistoryIds = new Set([...selectedHistoryIds].filter(id => state.history.some(r => r.id === id)));
           setCloudStatus("Firebase 已連線，資料同步中。", "ok");
           render();

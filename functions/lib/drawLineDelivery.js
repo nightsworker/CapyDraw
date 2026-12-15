@@ -111,6 +111,7 @@ async function markDrawPublished(recordRef, {
 }
 
 async function sendDrawLineRecord({
+  resolveReserves,
   historyRef,
   bindings,
   groupId,
@@ -147,8 +148,10 @@ async function sendDrawLineRecord({
   }
 
   const useCurrentReserves = [day(now), nextDay(day(now))].includes(found.record.date);
-  const rendered = buildDrawLineMessage(found.record, bindings || {}, groupId, {useCurrentReserves});
+  let rendered;
   try {
+    if (resolveReserves && useCurrentReserves) found.record = await resolveReserves(found.record);
+    rendered = buildDrawLineMessage(found.record, bindings || {}, groupId, {useCurrentReserves});
     await pushMessage({
       to: groupId,
       messages: [rendered.message],

@@ -280,6 +280,7 @@ function isTaipeiLastMinute(now) {
 }
 
 async function dispatchTomorrowDraw({
+  resolveReserves,
   onPublished,
   settings,
   occurrence: suppliedOccurrence = null,
@@ -324,6 +325,7 @@ async function dispatchTomorrowDraw({
       previousStatus: claim.previousStatus || null};
   }
   try {
+    if (resolveReserves) selection.record = await resolveReserves(selection.record);
     const rendered = buildDrawLineMessage(selection.record, bindings || {}, defaultGroupId, {useCurrentReserves: true});
     const message = {
       ...rendered.message,

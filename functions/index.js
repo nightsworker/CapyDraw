@@ -162,6 +162,16 @@ const {
 } = require("./lib/linePendingAnnouncements");
 const {consumePendingAnnouncements} = require("./lib/linePendingRuntime");
 const sailing = require("./lib/sailingRuntime");
+const authority = require("./lib/reserveAuthority");
+const sailingAdmin = require("./lib/sailingAdmin");
+const {validDate} = require("./lib/sailing");
+
+async function gatedSettings(db, settings) {
+  if (settings?.privateReserve !== true) return {...settings, privateReserve: false, sailing: null};
+  authority.check((await db.ref("guildDraw/reserveAuthority/live/version").get()).val() === 1,
+    "請先完成補位遷移。");
+  return settings;
+}
 const {enabled: sailingEnabled, rosterFor} = require("./lib/sailing");
 const {day: sailingDay, nextDay: followingDay} = require("./lib/reservePlans");
 const {buildLineErrorLog} = require("./lib/lineApiDiagnostics");
@@ -1489,7 +1499,7 @@ async function processLineWebhookEventWithPending(event, payload, token) {
     const parsed = planWebhookEvent(event).command;
     const system = ["departure", "reserve"].includes(parsed?.command);
     let settings;
-    const loadSettings = async () => settings ||= (await db.ref("guildDraw/lineSettings").get()).val() || {};
+    const loadSettings = async () => settings ||= await gatedSettings(db, (await db.ref("guildDraw/lineSettings").get()).val());
     let command;
     if (system) {
       try {
@@ -1511,15 +1521,21 @@ async function processLineWebhookEventWithPending(event, payload, token) {
         },
         prepare: async (item, key, now) => sailing.prepare(db, await loadSettings(), item, key, now),
         finish: (entry, result, now) => sailing.finish(db, entry, result, now),
+        receipt: (entry, now) => sailing.change(sailing.dayRef(db, entry.date), s => {
+          if (s.flight?.key === entry.key) s.flight.acceptedAt = +now;
+        }),
         publish: async record => sailing.publish(db, await loadSettings(), record),
       },
       db,
       event,
       defaultGroupId,
       normalMessages: collector.messages,
-      ensurePlans: () => syncReservePlans(db.ref("guildDraw/main")),
+      ensurePlans: async () => {
+        if (!(await loadSettings()).privateReserve) await syncReservePlans(db.ref("guildDraw/main"));
+      },
       renderDraw: async (record, item) => {
         const config = (await loadSettings()).sailing;
+        if (settings.privateReserve) record = await authority.resolve(db, record);
         const now = new Date();
         const invite = record.date === followingDay(sailingDay(now)) && Boolean(rosterFor(record, config, now));
         return renderPendingDraw(record, item,
@@ -1613,8 +1629,10 @@ exports.sendDrawToLine = onRequest({
     json(res, 409, {ok: false, error: "尚未設定正式 LINE 群組，請先完成一筆有效綁定，或由管理員明確設定。"});
     return;
   }
-  await syncReservePlans(db.ref("guildDraw/main"));
+  const policy = await gatedSettings(db, settingsSnapshot.val());
+  if (!policy.privateReserve) await syncReservePlans(db.ref("guildDraw/main"));
   const outcome = await sendDrawLineRecord({
+    resolveReserves: policy.privateReserve ? record => authority.resolve(db, record) : null,
     historyRef: db.ref("guildDraw/main/history"),
     bindings: bindingsSnapshot.val() || {},
     groupId,
@@ -1638,7 +1656,7 @@ exports.sendDrawToLine = onRequest({
     json(res, 409, {ok: false, error: "這筆抽籤目前無法發送，請稍後再試。"});
     return;
   }
-  await sailing.publish(db, settingsSnapshot.val(), outcome.record)
+  await sailing.publish(db, policy, outcome.record)
     .catch(() => logger.error("Manual draw sailing initialization failed"));
   json(res, 200, {
     ok: true,
@@ -1786,12 +1804,60 @@ async function getLineScheduleResponse() {
   };
 }
 
+// Legacy draws do not require Google sign-in. Expose only the cutover bit.
+exports.getReserveMode = onRequest({region: REGION}, async (req, res) => {
+  if (!applyAdminCors(req, res)) return res.status(403).end();
+  if (req.method === "OPTIONS") return res.status(204).end();
+  if (req.method !== "GET") return res.status(405).end();
+  res.set("Cache-Control", "no-store");
+  const flag = await getDatabase().ref("guildDraw/lineSettings/privateReserve").get();
+  json(res, 200, {privateReserve: flag.val() === true});
+});
+
 exports.getSailingDays = onRequest({region: REGION}, async (req, res) =>
   withAdminRequest(req, res, ["GET"], async () => {
     const db = getDatabase();
+    const settings = await gatedSettings(db, (await db.ref("guildDraw/lineSettings").get()).val());
+    json(res, 200, {ok: true, enabled: settings.sailing?.enabled === true, privateReserve: settings.privateReserve,
+      deputies: settings.sailing?.deputies || [],
+      days: await sailing.view(db, settings, new Date(), req.query.date)});
+  }));
+
+exports.manageSailing = onRequest({region: REGION}, async (req, res) =>
+  withAdminRequest(req, res, ["POST"], async user => {
+    const db = getDatabase();
     const settings = (await db.ref("guildDraw/lineSettings").get()).val() || {};
-    json(res, 200, {ok: true, enabled: settings.sailing?.enabled === true,
-      days: await sailing.view(db, settings)});
+    const input = req.body || {};
+    let result;
+    if (input.action === "migrate") {
+      authority.check(!settings.privateReserve && !settings.sailing?.enabled, "請先停用自動化。");
+      result = await authority.migrate(db, input.fingerprint);
+    } else if (input.action === "officers") {
+      result = await sailingAdmin.officers(db, settings, input.ids, input.commit);
+    } else {
+      authority.check(settings.privateReserve === true &&
+        (await db.ref("guildDraw/reserveAuthority/live/version").get()).val() === 1, "補位尚未遷移。");
+      if (input.action === "inputs") {
+        result = await authority.reviewInputs(db, input.fingerprint);
+      } else if (["sync", "refresh", "filled", "skipped"].includes(input.action)) {
+        const date = input.date || sailingDay();
+        authority.check(validDate(date), "日期無效。");
+        const voyage = (await sailing.dayRef(db, date).get()).val();
+        const options = {date, action: input.action === "sync" ? null : input.action,
+          expected: input.expected, replaced: input.replaced, closed: Boolean(voyage?.completedAt)};
+        if (input.record) {
+          authority.check(validDate(input.record.date) && typeof input.record.id === "string" &&
+            Array.isArray(input.record.memberIdentity?.cabin4), "缺少抽籤身分資料。");
+          options.record = input.record;
+        }
+        const live = input.action === "sync" && !input.record ?
+          (await db.ref("guildDraw/reserveAuthority/live").get()).val() :
+          (await authority.operate(db, options)).live;
+        authority.check(live?.version === 1, "私有補位未就緒");
+        result = {projection: authority.projection(live)};
+      } else result = await sailingAdmin.manage(db, settings, input, user.uid);
+    }
+    json(res, 200, {ok: true, ...result});
   }));
 
 exports.getLineSchedules = onRequest({region: REGION}, async (req, res) =>
@@ -1914,7 +1980,8 @@ exports.getLineBindings = onRequest({region: REGION}, async (req, res) =>
       groupId,
       adminLineUserIds: settings.adminLineUserIds,
     });
-    json(res, 200, {ok: true, hasDefaultGroup: Boolean(groupId), members});
+    json(res, 200, {ok: true, hasDefaultGroup: Boolean(groupId), members,
+      privateReserve: settings.privateReserve === true});
   }));
 
 exports.refreshMemberLineName = onRequest({
@@ -2212,20 +2279,22 @@ exports.scheduleDispatcher = onSchedule({
 }, async () => {
   const db = getDatabase();
   const now = new Date();
-  const reserveSync = await syncReservePlansIfNeeded(db.ref("guildDraw/main"), now);
+  const settingsSnapshot = await db.ref("guildDraw/lineSettings").get();
+  const policy = await gatedSettings(db, settingsSnapshot.val()).catch(() => ({privateReserve:true, blocked:true}));
+  const reserveSync = policy.privateReserve ? await authority.sync(db, now).catch(() => ({status:"not-synced"})) :
+    await syncReservePlansIfNeeded(db.ref("guildDraw/main"), now);
   if (reserveSync.status === "not-synced") {
     logger.warn("Reserve plan synchronization incomplete", {status: reserveSync.status});
   } else if (reserveSync.status !== "current") {
     logger.info("Reserve plan synchronization", {status: reserveSync.status});
   }
   const [tomorrowSnapshot, tomorrowRunsSnapshot, itemsSnapshot, runsSnapshot,
-    bindingsSnapshot, settingsSnapshot] = await Promise.all([
+    bindingsSnapshot] = await Promise.all([
     db.ref("guildDraw/lineSchedules/tomorrowDraw").get(),
     db.ref("guildDraw/lineSchedules/tomorrowRuns").get(),
     db.ref("guildDraw/lineSchedules/items").get(),
     db.ref("guildDraw/lineSchedules/runs").get(),
     db.ref("guildDraw/lineBindings").get(),
-    db.ref("guildDraw/lineSettings").get(),
   ]);
   const defaultGroupId = settingsSnapshot.child("defaultGroupId").val();
   if (!defaultGroupId) {
@@ -2233,7 +2302,7 @@ exports.scheduleDispatcher = onSchedule({
     return;
   }
   const bindings = bindingsSnapshot.val() || {};
-  await sailing.tick(db, settingsSnapshot.val(), now)
+  await sailing.tick(db, policy, now)
     .catch(() => logger.error("Sailing dispatcher failed"));
   const groupPendingRef = pendingGroupRef(db, defaultGroupId);
   const enqueueAnnouncement = (announcement) =>
@@ -2244,9 +2313,10 @@ exports.scheduleDispatcher = onSchedule({
     latestTomorrowOccurrence(tomorrowSettings, now),
     tomorrowRunsSnapshot.val() || {},
   );
-  if (tomorrowOccurrence) {
+  if (tomorrowOccurrence && !policy.blocked) {
     const result = await dispatchTomorrowDraw({
-      onPublished: record => sailing.publish(db, settingsSnapshot.val(), record, now)
+      resolveReserves: policy.privateReserve ? record => authority.resolve(db, record, now) : null,
+      onPublished: record => sailing.publish(db, policy, record, now)
         .catch(() => logger.error("Published sailing initialization failed")),
       settings: tomorrowSettings,
       occurrence: tomorrowOccurrence,

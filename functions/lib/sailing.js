@@ -43,8 +43,26 @@ function fromDraw(record, config, now) {
     rosterFor(record, config, now) : null;
 }
 
+function validDate(date) {
+  return typeof date === "string" && /^\d{4}-\d\d-\d\d$/u.test(date) &&
+    Number.isFinite(at(date, "00:00")) && day(at(date, "00:00")) === date;
+}
+
+function closeAt(s) {
+  return s.openAt ? at(nextDay(day(s.openAt)), "00:00") : 0;
+}
+
 function advance(s, now) {
   const midnight = at(s.date, "00:00");
+  if (s.completedAt || (s.openAt && now >= closeAt(s))) {
+    s.completedAt ||= closeAt(s);
+    if (s.retry && !s.flight && !s.repair) {
+      s.repair = {flight:s.retry, id:s.retry.key, sent:false, time:+now};
+      delete s.retry;
+    }
+    s.status = "COMPLETED";
+    return;
+  }
   if (s.issue || s.flight) return;
   if (s.t0) {
     s.status = now >= s.openAt ?
@@ -67,7 +85,7 @@ function remaining(s) {
 }
 
 function due(s, now) {
-  if (s.issue || s.flight) return null;
+  if (s.issue || s.flight || s.completedAt || (s.openAt && now >= closeAt(s))) return null;
   let kind, time;
   if (s.t0) {
     if (now >= s.openAt || s.cabinSentAt) return null;
@@ -94,7 +112,7 @@ function due(s, now) {
 
 function setTime(s, args, memberIds, now) {
   if (s.t0) return "⚠️ 今日發船流程已啟動，無法再修改發船時間。";
-  if (s.flight || s.issue) return "⚠️ 公告發送中或待人工核對，暫時無法修改。";
+  if (s.flight || s.issue || s.repair) return "⚠️ 公告發送中或待人工核對，暫時無法修改。";
   advance(s, now);
   const tomorrow = s.date === nextDay(day(now));
   if (!tomorrow && s.date !== day(now)) return unavailable;
@@ -137,6 +155,7 @@ function settle(s, key, result, now) {
   if (result === "sent") {
     if (kind === "departure" && !s.t0) {
       s.t0 = +now;
+      s.t0Source = "line";
       s.remindAt = +now + 8 * HOUR;
       s.openAt = +now + 9 * HOUR;
     }
@@ -148,4 +167,5 @@ function settle(s, key, result, now) {
   advance(s, now);
 }
 
-module.exports = {advance, at, due, enabled, fromDraw, rosterFor, hm, remaining, setTime, settle, unavailable};
+module.exports = {advance, at, due, enabled, fromDraw, rosterFor, hm, remaining, setTime, settle, unavailable,
+  closeAt, validDate};

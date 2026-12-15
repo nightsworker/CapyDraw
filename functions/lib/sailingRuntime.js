@@ -5,6 +5,8 @@ const {decideLineSyncAccess} = require("./line-sync");
 const {normalizeMemberId} = require("./memberIdentity");
 const {advance, at, due, enabled, fromDraw, hm, remaining, setTime, settle, unavailable} = require("./sailing");
 const {bindingMap, render} = require("./sailingMessages");
+const {closeAt, validDate} = require("./sailing");
+const authority = require("./reserveAuthority");
 const {buildPendingAnnouncement, enqueuePendingAnnouncement, pendingGroupRef,
   pendingGroupKey, pendingEventKey, webhookEventId} = require("./linePendingAnnouncements");
 
@@ -16,10 +18,11 @@ const callsRef = (db, date) => db.ref("guildDraw/main/reserveCalls/" + date);
 
 // The dispatcher probes only this scalar. Zero means no more timer work.
 function nextDue(s) {
-  if (s.issue || s.flight) return 0;
+  if (s.completedAt) return 0;
+  if (s.issue || s.flight || s.repair) return closeAt(s);
   const queued = s.queued?.kind;
   if (s.t0) {
-    if (s.status.startsWith("REPLACEMENT_")) return 0;
+    if (s.status.startsWith("REPLACEMENT_")) return closeAt(s);
     return queued === "cabin" || s.cabinSentAt ? s.openAt : s.remindAt;
   }
   const end = at(nextDay(s.date), "00:00");
@@ -34,20 +37,37 @@ function nextDue(s) {
 // as the mutation base; only return results from the final transaction attempt.
 async function change(ref, fn) {
   let value;
+  let failure;
   const tx = await ref.transaction(current => {
+    failure = null;
     value = undefined;
     if (current === null || current === undefined) return null;
     const before = JSON.stringify(current);
-    value = fn(current);
+    try {
+      value = fn(current);
+    } catch (error) {
+      failure = error;
+      return;
+    }
     current.nextDueAt = nextDue(current);
     if (JSON.stringify(current) !== before) return current;
   });
+  if (failure) throw failure;
   return {value, state: tx.snapshot.val()};
 }
 
 async function publish(db, settings, record, now = new Date()) {
   const initial = fromDraw(record, settings.sailing, now);
   if (!initial || !settings.defaultGroupId) return;
+  if (settings.privateReserve) {
+    const ref = authority.base(db, settings);
+    const [frozen, stored] = await Promise.all([
+      read(ref.child("frozen/" + initial.date)), read(ref.child("records/" + initial.date)),
+    ]);
+    authority.check(authority.sameRoster(stored, record) &&
+      JSON.stringify(frozen || []) === JSON.stringify(initial.reserves),
+    "已公布補位與私有名單不符。");
+  }
   initial.group = pendingGroupKey(settings.defaultGroupId);
   initial.nextDueAt = nextDue(initial);
   await dayRef(db, initial.date).transaction(old => {
@@ -94,7 +114,7 @@ async function tick(db, settings, now) {
     const record = await read(db.ref("guildDraw/main/history/" + seed.index));
     if (record?.id === seed.recordId && record.date === seed.date) await publish(db, settings, record, now);
   }
-  await Promise.all([today, nextDay(today, -1)].map(async date => {
+  await Promise.all([today, nextDay(today, -1), nextDay(today, -2)].map(async date => {
     if (!enabled(date, settings.sailing)) return;
     const ref = dayRef(db, date);
     const deadline = await read(ref.child("nextDueAt"));
@@ -130,8 +150,10 @@ async function command(db, settings, event, parsed, now = new Date()) {
     if (!decideLineSyncAccess(settings.defaultGroupId, groupId, settings.adminLineUserIds, userId).allowed) {
       return reply("⚠️ 此指令僅限管理員使用。");
     }
-    if (!/^[1-5]$/u.test(parsed.args)) return reply("⚠️ 請輸入有效的補位人數，例如「!補位 2」。");
-    return reserve(db, settings, now, key, Number(parsed.args));
+    const match = /^([1-5])(?:\s+(\S+))?$/u.exec(parsed.args);
+    if (!match) return reply("⚠️ 請輸入有效的補位人數，例如「!補位 2」。");
+    if (match[2] && !validDate(match[2])) return reply("⚠️ 請輸入有效日期 YYYY-MM-DD。");
+    return reserve(db, settings, now, key, Number(match[1]), match[2]);
   }
   const days = await nearby(db, settings, now, 1);
   const target = days.at(-1);
@@ -154,23 +176,27 @@ async function command(db, settings, event, parsed, now = new Date()) {
   return {...reply(value), preferredId};
 }
 
-// The public marker coordinates only ordinary website actions. It never
-// supplies an identity, authorization, delivery receipt or reserve candidate.
-async function reserve(db, settings, now, key, count) {
-  const days = await nearby(db, settings, now, -1);
-  const eligible = days.filter(s => s.t0 && now >= s.openAt &&
-    (day(now) === s.date || day(s.openAt) === day(now)));
+// Only the private mode coordinates calls and confirmations across clients.
+async function reserve(db, settings, now, key, count, selected) {
+  const nearbyDays = await nearby(db, settings, now, -1);
+  const days = nearbyDays.filter(s => (!selected || s.date === selected) && !s.completedAt &&
+    (!s.openAt || now < closeAt(s)));
+  if (selected && !days.length) return reply("⚠️ 指定航次已結航或不存在。");
+  const eligible = days.filter(s => s.t0 && now >= s.openAt && !s.flight && !s.issue && !s.repair && !s.retry);
+  if (!eligible.length && days.some(s => s.flight || s.issue || s.repair || s.retry)) return reply(busy);
   if (days.some(s => s.events?.[key])) return {};
   let open = eligible.filter(s => remaining(s).length);
   // Website confirmations live outside sailingDays. Only disambiguate
   // overlapping dates; recheck the chosen day under the normal lock below.
   if (open.length > 1) {
-    const rows = await Promise.all(open.map(s => read(callsRef(db, s.date))));
-    open = open.filter((s, i) => rows[i]?.busy || s.flight || remaining(s).some(id =>
+    const rows = await Promise.all(open.map(s => read(authority.row(db, settings, s.date))));
+    open = open.filter((s, i) => !rows[i]?.busy && remaining(s).some(id => !rows[i]?.called?.["m" + id] &&
       !["filled", "skipped"].includes(rows[i]?.confirmed?.["m" + id])));
   }
   if (eligible.length && !open.length) return reply("⚠️ 補位成員均已用盡，剩餘缺額請由管理員自行指派。");
-  if (open.length > 1 || !days.length) return reply("⚠️ 無法確定補位航次日期，請管理員核對。");
+  if (open.length > 1) return reply("⚠️ 目前有兩個航次尚可補位，請指定補位日期。\n無法確定目標，例：!補位 " +
+    count + " " + open[0].date);
+  if (!days.length) return reply("⚠️ 無法確定補位航次日期，請管理員核對。");
   if (!open.length) {
     const waiting = days.find(s => s.t0 && now < s.openAt);
     return reply(waiting ? "⚠️ 目前尚未開放補位，預計於 " +
@@ -180,48 +206,60 @@ async function reserve(db, settings, now, key, count) {
   const [target] = open;
   const {date} = target;
   const users = bindingMap(await read(db.ref("guildDraw/lineBindings")), settings.defaultGroupId);
-  const ref = callsRef(db, date);
-  // Website consume() checks this in its existing main transaction. If the
-  // website won first, its confirmed member IDs are already in this same node.
+  const ref = authority.row(db, settings, date);
+  // Website consumes on the parent live transaction; child lock conflicts
+  // force the parent to revalidate the selected rank.
   const lock = await ref.transaction(row => {
     if (row?.busy) return;
-    return {...row, busy: true};
+    return {...row, busy: settings.privateReserve ? key : true};
   });
   if (!lock.committed) return reply(busy);
-  const confirmed = lock.snapshot.val().confirmed || {};
-  // A web action that committed before the lock may have shortened today's
-  // queue. Never substitute a newly drawn member for a published rank.
-  if (date === day(now)) {
-    const [planDate, queue] = await Promise.all(["reservePlanDate", "reserveQueue"]
-      .map(field => read(db.ref("guildDraw/main/" + field))));
-    const expected = target.reserves.filter(id => !confirmed["m" + id]);
-    if (planDate !== date || expected.some((id, index) => queue?.[index] !== id)) {
-      await ref.update({busy: null});
-      return reply("⚠️ 今日補位順位與公布名單不符，請管理員核對。");
-    }
-  }
-  const {value} = await change(dayRef(db, date), s => {
-    if (s.events?.[key]) return {};
-    if (!active(s, settings) || s.issue || s.flight || !s.t0 || now < s.openAt) return reply(busy);
-    for (const id of s.reserves || []) {
-      const action = confirmed["m" + id];
-      if (["filled", "skipped"].includes(action)) {
-        s.used ||= {};
-        s.used["m" + id] = action;
+  try {
+    const confirmed = lock.snapshot.val().confirmed || {};
+    // A web action that committed before the lock may have shortened today's
+    // queue. Never substitute a newly drawn member for a published rank.
+    if (date === day(now)) {
+      const [planDate, queue] = await Promise.all(["reservePlanDate", "reserveQueue"]
+        .map(field => read(authority.base(db, settings).child(field))));
+      const expected = (target.reserves || []).filter(id => !confirmed["m" + id]);
+      if (planDate !== date || expected.some((id, index) => queue?.[index] !== id)) {
+        return reply("⚠️ 今日補位順位與公布名單不符，請管理員核對。");
       }
     }
-    const available = remaining(s);
-    advance(s, now);
-    if (!available.length) return reply("⚠️ 補位成員均已用盡，剩餘缺額請由管理員自行指派。");
-    if (available.length < count) return reply("⚠️ 今日僅剩 " + available.length + " 位補位成員，請重新輸入補位人數。");
-    const ids = available.slice(0, count);
-    s.flight = {key, kind: "reserve", ids, startedAt: +now};
-    s.events = {...s.events, [key]: +now};
-    s.updatedAt = +now;
-    return {...render(s, "reserve", now, users, [], ids, available.length - count), date, key};
-  });
-  if (!value?.date) await ref.update({busy: null});
-  return value || reply(busy);
+    const {value} = await change(dayRef(db, date), s => {
+      if (s.events?.[key]) return {};
+      if (!active(s, settings) || s.completedAt || s.issue || s.flight || s.repair || !s.t0 ||
+          now < s.openAt || now >= closeAt(s)) return reply(busy);
+      for (const id of s.reserves || []) {
+        if (lock.snapshot.val().called?.["m" + id]) {
+          s.called ||= {};
+          s.called["m" + id] = lock.snapshot.val().called["m" + id];
+        }
+        const action = confirmed["m" + id];
+        if (["filled", "skipped"].includes(action)) {
+          s.used ||= {};
+          s.used["m" + id] = action;
+        }
+      }
+      const available = remaining(s);
+      advance(s, now);
+      if (!available.length) return reply("⚠️ 補位成員均已用盡，剩餘缺額請由管理員自行指派。");
+      if (available.length < count) return reply("⚠️ 今日僅剩 " + available.length + " 位補位成員，請重新輸入補位人數。");
+      const ids = available.slice(0, count);
+      s.flight = {key, kind: "reserve", ids, startedAt: +now, revision: s.revision,
+        privateReserve: Boolean(settings.privateReserve)};
+      s.events = {...s.events, [key]: +now};
+      s.updatedAt = +now;
+      return {...render(s, "reserve", now, users, [], ids, available.length - count), date, key};
+    });
+    return value || reply(busy);
+  } finally {
+    const stored = await read(dayRef(db, date).child("flight"));
+    if (stored?.key !== key) {
+      if (settings.privateReserve) await authority.unlock(db, date, key, [], now);
+      else await ref.update({busy: null});
+    }
+  }
 }
 
 async function prepare(db, settings, item, key, now) {
@@ -229,8 +267,24 @@ async function prepare(db, settings, item, key, now) {
   if (!enabled(date, settings.sailing)) return {release: true};
   const ref = dayRef(db, date);
   const snapshot = await read(ref);
+  if (snapshot?.repair) return {release: true};
+  if (item.kind === "reserve") {
+    if (!active(snapshot, settings) || snapshot.retry?.pendingId !== item.id) return null;
+    if (snapshot.completedAt || now >= closeAt(snapshot)) return null;
+    const users = bindingMap(await read(db.ref("guildDraw/lineBindings")), settings.defaultGroupId);
+    const owner = snapshot.retry.owner || snapshot.retry.key;
+    if ((await read(authority.row(db, settings, date)))?.busy !== owner) return {release: true};
+    const {value} = await change(ref, s => {
+      if (s.flight || s.issue || s.repair || s.completedAt || s.revision !== item.revision ||
+          s.retry?.pendingId !== item.id || !s.retry.ids.every(id => remaining(s).includes(id))) return;
+      const ids = s.retry.ids;
+      s.flight = {...s.retry, owner, key, startedAt: +now};
+      return {...item, date, key, ...render(s, "reserve", now, users, [], ids, remaining(s).length - ids.length)};
+    });
+    return value;
+  }
   const valid = s => {
-    if (!active(s, settings) || s.revision !== item.revision || date !== s.date) return false;
+    if (!active(s, settings) || s.repair || s.revision !== item.revision || date !== s.date) return false;
     const job = due(s, now);
     return job && job.id === item.id && job.kind === item.kind && job.time === Date.parse(item.scheduledFor);
   };
@@ -253,7 +307,7 @@ async function prepare(db, settings, item, key, now) {
   const {value} = await change(ref, s => {
     if (!valid(s)) return;
     advance(s, now);
-    s.flight = {key, kind: item.kind, startedAt: +now, pendingId: item.id};
+    s.flight = {key, kind: item.kind, startedAt: +now, pendingId: item.id, revision: s.revision};
     s.updatedAt = +now;
     return {...item, date, key, ...render({...s, names: {...s.names, ...names}}, item.kind, now, users, officers)};
   });
@@ -264,22 +318,40 @@ async function finish(db, entry, result, now) {
   const {date, key} = entry;
   const {value} = await change(dayRef(db, date), s => {
     if (s.flight?.key !== key) return;
-    const {kind, ids} = s.flight;
+    const {kind, ids, privateReserve, owner} = s.flight;
+    if (s.retry && result === "failed") {
+      delete s.flight;
+      return;
+    }
+    if (result === "sent") delete s.retry;
+    if (kind === "reserve" && privateReserve && result !== "unknown") {
+      s.repair = {flight: s.flight, id: key, time: +now, sent: result === "sent"};
+    }
     settle(s, key, result, now);
     s.updatedAt = +now;
-    return kind === "reserve" ? ids : null;
+    return kind === "reserve" ? {ids, privateReserve, owner} : null;
   });
   if (value && result !== "unknown") {
     const updates = {busy: null};
-    if (result === "sent") for (const id of value) updates["called/m" + id] = +now;
-    await callsRef(db, date).update(updates);
+    if (result === "sent") for (const id of value.ids) updates["called/m" + id] = +now;
+    if (value.privateReserve) {
+      await authority.unlock(db, date, value.owner || key, result === "sent" ? value.ids : [], now);
+      await change(dayRef(db, date), s => {
+        if (s.repair?.id === key) delete s.repair;
+      });
+    }
+    else await callsRef(db, date).update(updates);
   }
 }
 
-async function view(db, settings, now = new Date()) {
-  const days = await Promise.all([-1, 0, 1].map(i => read(dayRef(db, nextDay(day(now), i)))));
+async function view(db, settings, now = new Date(), date) {
+  if (date) authority.check(validDate(date), "日期不正確");
+  const days = await Promise.all((date ? [date] : [-1, 0, 1].map(i => nextDay(day(now), i)))
+    .map(d => read(dayRef(db, d))));
   return Promise.all(days.filter(s => s && s.group === pendingGroupKey(settings.defaultGroupId)).map(async s => {
-    const row = await read(callsRef(db, s.date));
+    const row = await authority.inspect(db, settings, s.date);
+    const item = s.flight?.pendingId ?
+      await read(pendingGroupRef(db, settings.defaultGroupId).child("items/" + s.flight.pendingId)) : null;
     const missing = Object.keys(s.called || {}).some(key => !row?.called?.[key]);
     const warning = s.flight ? "發送中或待核對：" + s.flight.kind + " " +
       new Date(s.flight.startedAt).toLocaleString("zh-TW", {timeZone: "Asia/Taipei"}) :
@@ -290,10 +362,15 @@ async function view(db, settings, now = new Date()) {
       departAt: s.departAt, t0: s.t0, remindAt: s.remindAt, cabinSentAt: s.cabinSentAt,
       openAt: s.openAt, called: Object.keys(s.called || {}).map(k => k.slice(1)),
       reserves: s.reserves || [], status: s.status,
+      confirmed: row?.confirmed || {}, t0Source: s.t0Source, completedAt: s.completedAt,
+      repair: s.repair?.id, repairAt: s.repair?.flight.startedAt,
+      flight: s.flight && {...s.flight, active: +now < s.flight.startedAt + 120000 ||
+        Boolean(item?.claim?.leaseUntil > now), acceptedAt: s.flight.acceptedAt || Date.parse(item?.sentAt) || null,
+        outcome: item?.sentAt || s.flight.acceptedAt ? "已有成功收據，待結算" : s.issue || "尚未完成結算"},
       issue: [s.issue, warning].filter(Boolean).join("；") ||
         (!s.departAt && s.status === "NEEDS_MANUAL_INTERVENTION" ? "逾時未指定" : ""),
     };
   }));
 }
 
-module.exports = {command, finish, prepare, publish, tick, view};
+module.exports = {command, finish, prepare, publish, tick, view, change, dayRef, nextDue};

@@ -213,13 +213,15 @@ async function claimPendingBatch(groupRef, {
   // Only settled sailing items are disposable: the private date record owns
   // the durable receipts. Never remove active leases or other announcement types.
   const expired = Object.values(serverState.items || {}).filter(item =>
-    item?.type === "sailing" && ["sent", "cancelled"].includes(item.status) &&
+    item?.type === "sailing" && !item.awaitingSettlement && ["sent", "cancelled"].includes(item.status) &&
     Date.parse(item.sentAt || item.cancelledAt) < now.getTime() - 86400000).slice(0, 8);
   if (expired.length) {
     await Promise.allSettled(expired.map(item => groupRef.child("items/" + item.id)
       .transaction(current => {
         if (current === null) return null;
-        if (current?.type === "sailing" && ["sent", "cancelled"].includes(current.status)) return null;
+        if (current?.type === "sailing" && !current.awaitingSettlement &&
+            ["sent", "cancelled"].includes(current.status) &&
+            Date.parse(current.sentAt || current.cancelledAt) < now.getTime() - 86400000) return null;
       })));
   }
   const eligible = eligiblePendingItems(serverState.items, now);
@@ -293,6 +295,7 @@ async function claimPendingBatch(groupRef, {
 }
 
 async function settlePendingItem(itemRef, eventKey, {
+  awaitingSettlement = false,
   sent = false,
   cancelled = false,
   released = false,
@@ -312,6 +315,7 @@ async function settlePendingItem(itemRef, eventKey, {
     }
     if (sent) {
       settledItem = {...current, status: "sent", claim: null, sentAt,
+        ...(awaitingSettlement ? {awaitingSettlement:true} : {}),
         sentVia: "reply", error: null};
     } else if (cancelled) {
       settledItem = {...current, status: "cancelled", claim: null,
@@ -326,6 +330,7 @@ async function settlePendingItem(itemRef, eventKey, {
 }
 
 async function settlePendingBatch(groupRef, claim, {
+  unresolvedIds = [],
   sentIds = [],
   cancelledIds = [],
   releasedIds = [],
@@ -339,6 +344,7 @@ async function settlePendingBatch(groupRef, claim, {
   const settledItems = (await Promise.all(claim.items.map((item) =>
     settlePendingItem(groupRef.child(`items/${item.id}`), claim.eventKey, {
       sent: sent.has(item.id),
+      awaitingSettlement: unresolvedIds.includes(item.id),
       cancelled: cancelled.has(item.id),
       released: released.has(item.id),
       sentAt,

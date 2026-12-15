@@ -405,23 +405,25 @@ LINE 的真正 mention 要求官方帳號、接收者與所有被 mention 的使
 
 ## 每日發船（預設關閉，Asia/Taipei）
 
-上線順序：先更新 lineWebhook、scheduleDispatcher、sendDrawToLine、getSailingDays，確認正常後更新 Pages（包含 reservePlans.js），請所有操作人員重新載入網站。不要讓舊 webhook 處理新型 pending。新功能不調整 Rules、不需重抽、不自動遷移。現有「明日抽籤」仍須自行設定 16:00。
+以下路徑相對於 guildDraw。兩個開關分離，預設均關。私有 reserveAuthority、sailingDays 與公開 main 同層，依本庫 Rules 預設拒絕客戶端存取。不可在 main 下假設子規則能抵銷父層授權。
 
-由 Firebase 專案管理員在私有 `guildDraw/lineSettings/sailing` 設定以下 JSON（示例 ID 與日期必須替換）。會長沿用 main/presidentMemberId，deputies 是所有副會長的 Member ID 字串陣列，不是 LINE 管理員。啟用前逐一核對會員與正式群綁定，至少一名副會長，連同會長最多 20 人；缺設定會保留發船 pending，不會假裝已通知。
+### 上線與回退
 
-```json
-{"enabled":false,"startDate":"2026-12-17","deputies":["10001","10002"]}
-```
+1. 另行批准後先備份，核對實際 Rules。保持 lineSettings/privateReserve 和 lineSettings/sailing/enabled 關閉，先更新 getReserveMode、getLineBindings、getSailingDays、manageSailing、lineWebhook、sendDrawToLine、scheduleDispatcher，確認流量和啟動後才更新網站。getReserveMode 僅回傳模式布林值；異動仍需既有 Google 管理員權限，LINE 補位沿用 Bot 管理權限。
+2. 停止舊版寫入及所有抽籤、補位、發布作業，避開跨日，排清在途請求。不是只重整網站：切換窗口需另外批准暫停 main 客戶端寫入；Admin SDK 不受 Rules 約束也要停寫。公開 writer 仍可破壞公開會員、抽籤和 history；永久停用舊 writer 需另案將新網站寫入移到受控 API 或收緊客戶端授權，不能直接禁止 main 後照用現有網站。
+3. Google 管理員在今日補位 → 補位遷移／資格差異預覽。manageSailing 的 migrate 不帶 fingerprint 僅預覽，核對當日、明日、會員、已發名單、池與使用次數、busy、補上／跳過和備份，再雙確認。重讀比對指紋後只允許首次建立，已有資料不覆寫；非跨節點原子快照，期間不能有其他 writer。逐項比對 archive/legacy、archive/records、live 的池、已用池、名單、近期確認及 frozen，確認 version=1、來源未變才由專案管理員切 privateReserve=true；不重寫 history。若有差異停止切換，既有快照不得盲目重建。
+4. 私有模式：網站確認和 LINE 呼叫以 live 父交易和 reserveCalls/日期 子鎖協調。會員、會長、排除與週間設定變更需另按資格差異預覽，核對後才採納。使用原 reservePlans。發布準備時先凍結順位，失敗也不自行重抽。舊頁仍可顯示或寫入錯誤的公開副本，不能當成成功；以新版管理頁和私有資料為準。網站抽籤寫公開 history 與私有規劃非同一交易，錯誤時需比對日期、record ID 和角色再發布。
+5. 核對會長／設定副會長：輸入實際副會長 Member ID（逗號分隔，1–19 位），確認角色、啟用、正式群綁定及重複警告。設定 lineSettings/sailing/startDate 為下一個未公告日期，驗收私有模式後才於前一日公告前開 enabled。明日抽籤排程需另設 16:00。若需已公布的明日航次，核對私有凍結名單後可設 sailing/seed={date,recordId,index}，每五分鐘僅檢查對應單筆，成功後移除。
+6. 回退先關 sailing/enabled，核對 flight、repair、busy 和 pending，勿讓舊 webhook 消費新公告。保留 privateReserve；切換後如有新交易，必須停寫、匯出並逐項對帳逆向轉換後才可恢復舊版，不提供自動回寫。尚未切換時可維持舊流程。
 
-選驗收後下一個尚未公告的航次作 startDate，於前一日公告前將 enabled 切為 true。已發布的隔日名單可額外指定 `seed: {date, recordId, index}`：先唯讀確認日期唯一、ID、history 陣列位置、發布時間次數與 Member ID 快照。每五分鐘僅在該日期仍為明日、航次不存在時讀此筆，索引已移動則拒絕，成功後移除 seed。若當日 16:00 排程尚未執行，既有已發布分支也可接續。未公布、舊日期或缺身分資料不匯入。一般手動發送文案不變；自動明日公告才增加指令說明，補位順序無論開關均維持純遊戲名。
+### 航次與異常
 
 * 正式群公布成功後，船長可用 !發船時間 9:30（也接受 ！發船時間）。當日可用立刻、馬上、現在。14:00 整分鐘有效；不接受過去時間。通知送出前可修改，處理中或不確定時拒絕。
 * 未指定：08:00 提醒船長，12:30 移交守護天使，14:01 僅通知會長人工處理。已指定者不移交。已過日未通知不自動發船。指令與排程共用 daily transaction；舊 revision 在 Reply 前失效。
-* 發船通知 Reply 成功才建立 T0（非遊戲確認）。+8h 提醒原第四船艙，+9h 停止提醒，僅開放 LINE Bot 管理員 !補位 1 至 5。前日若跨午夜才開放則仍可操作至開放日結束，多個有效日期拒絕。網站「今日補位」下查看／更新每日發船狀態；只有補上、跳過才消耗資格。跨日確認用前日按鈕。
-* 私有 sailingDays/{日期} 保存 recordId、角色 ID、顯示名、revision、queued、flight、事件摘要、成功時間及 called。公開 main/reserveCalls/{日期} 僅保存一般補位協調 busy、called、confirmed（會員編號，不含權限及 LINE 身分），並非授權來源。網站沿用既有 transaction，平常儲存改用 update 略過協調節點。舊網站和直接寫入公開 main 的客戶端不受此協調保護。
-* 關閉 enabled 會暫停新動作，已進入發送的請求仍須完成結算。保留航次、T0、未決通知；恢復前先核對正式群、flight、busy、日期與已送紀錄。timeout、5xx、重啟留下的未決鎖須人工比對 LINE 與紀錄，勿盲目解鎖重送。回退舊程式前先停用並隔離未結案 sailing pending，避免舊 renderer 誤發。沒有強制設定 T0 的指令。
-
-成本：tick 沿用現有 settings，常態每分鐘看今天與昨天 nextDueAt，最多 2 次 get、0 寫；每月 30 天約 86,400 個純量，按 13 bytes 約 1.12 MB。無待送的一般聊天無額外 get，原 queue 內已結算航次公告保留約一天，後續 carrier 每次最多清理 8 筆。例：每天 500 個事件、平均 3 筆 × 500 bytes 額外 queue，月增約 22.5 MB。另按每天 10 次需要 40 KB 綁定的指令／通知計約 12 MB；合計約 36 MB，未含協定、重試、交易與既有 listener 的同步。不是帳單實測。
+* 發船 Reply 成功建立 T0。當日未指定且已進入人工介入，管理員可雙確認 14:01 後實際時間、原因及預覽，不重送、不改船長。+8h 提醒，+9h 開放，不追發過時提醒。Bot 管理員用 !補位 1 至 5，同時兩航次須指定，例如 !補位 2 2026-12-17。
+* 補位開放日隔天 00:00 自動結航，也可手動結航。未用不扣，已呼叫不代表補上。按順位人工補上或跳過，跨日使用前日按鈕。更早紀錄按日期查閱，不自動變更或逆改已公布名單；超出確認窗口須另行人工對帳。
+* 待核對：預設查昨日至明日，可指定單日。無法證實時保持鎖定。至少等 120 秒且 claim 租約結束後，核對原日期、key、revision、LINE 及成功時間。確認已送達填原時間與證據；確定未送達才釋放原公告重試，補位重試只用原成員。預覽後雙確認，sailingDays/日期/audit 記錄 UID、原因、時間及前後狀態。跨節點未完成使用「完成原結算同步」，不直接 Push。無收據時靠人工查證，不能保證外部 exactly-once。
+* 無到期工作按分鐘讀版本、日期及最多三個 nextDueAt 純量，不掃歷史航次。30 天三個 13-byte 時間約 1.68 MB；另計設定增量、queue、綁定、網站管理查詢與交易。以每天 500 次 × 1.5 KB、10 次 × 40 KB、20 次網站操作 × 10–20 KB、每分鐘額外設定 100 B 估約 47–53 MB/月，未含協定、重試、首次遷移及既有流量。
 
 ## 今日與明日補位
 

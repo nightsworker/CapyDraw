@@ -40,7 +40,7 @@ test("scheduler binds OpenAI only and has no automatic LINE push path", () => {
 test("dispatcher gates reserve reconciliation with the small persisted marker", () => {
   const handler = indexSource.match(/exports\.scheduleDispatcher = onSchedule\([\s\S]*?(?=\nexports\.|$)/u);
   assert.ok(handler);
-  assert.match(handler[0], /const reserveSync = await syncReservePlansIfNeeded\(db\.ref\("guildDraw\/main"\), now\)/u);
+  assert.match(handler[0], /policy\.privateReserve \? await authority\.sync\(db, now\)\.catch\([^\n]+ :\s*await syncReservePlansIfNeeded\(db\.ref\("guildDraw\/main"\), now\)/u);
   assert.doesNotMatch(handler[0], /await syncReservePlans\(db\.ref\("guildDraw\/main"\), now\)/u);
   assert.match(handler[0], /Reserve plan synchronization incomplete/u);
 });
@@ -96,7 +96,7 @@ test("webhook collects normal and pending messages before one direct Reply API c
   assert.ok(wrapper);
   assert.match(wrapper[0], /replyCollectorStorage\.run/u);
   assert.match(wrapper[0], /consumePendingAnnouncements/u);
-  assert.match(wrapper[0], /ensurePlans: \(\) => syncReservePlans\(db\.ref\("guildDraw\/main"\)\)/u);
+  assert.match(wrapper[0], /ensurePlans: async .*\s+if .*privateReserve\) await syncReservePlans\(db\.ref\("guildDraw\/main"\)\)/u);
   assert.match(wrapper[0], /normalMessages: collector\.messages/u);
   assert.match(wrapper[0], /sendReplyMessagesNow\(event\.replyToken/u);
   assert.doesNotMatch(wrapper[0], /pushLineMessages|\/message\/push/u);

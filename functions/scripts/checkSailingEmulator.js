@@ -94,6 +94,9 @@ async function main() {
     assert.equal(accepted.sentPending.length, 1);
     const stuck = (await next.get()).val();
     assert.equal(stuck.flight.kind, "departure");
+    const receipt = require("../lib/linePendingAnnouncements").pendingGroupRef(a, "G")
+      .child("items/" + stuck.flight.pendingId + "/awaitingSettlement");
+    assert.equal((await receipt.get()).val(), true);
     assert.equal(stuck.nextDueAt, 0);
     assert.ok(!stuck.t0);
     const later = new Date(+tomorrow + 120000);
@@ -103,6 +106,96 @@ async function main() {
     assert.deepEqual(result.messages, [normal.message]);
     assert.match((await runtime.view(b, settings, later)).find(s => s.date === stuck.date).issue, /核對/u);
     console.log("PASS post-200 missing T0, no resend after lease, visible warning, normal reply");
+    const admin = require("../lib/sailingAdmin");
+    const auth = require("../lib/reserveAuthority");
+    const correction = {date: stuck.date, action: "sent", reason: "mock HTTP receipt",
+      revision: stuck.revision, key: stuck.flight.key, time: +tomorrow};
+    const preview = await admin.manage(a, settings, correction, "tester", later);
+    correction.token = preview.token;
+    await admin.manage(b, settings, correction, "tester", later);
+    assert.ok(!(await receipt.get()).exists());
+    assert.equal((await next.child("t0").get()).val(), +tomorrow);
+    assert.ok((await admin.manage(a, settings, correction, "tester", later)).alreadyApplied);
+    console.log("PASS repair post-200 receipt, original T0, idempotent audit");
+
+    // Use a fresh date for cutover. The previous legacy scenario is isolated.
+    const date = "2026-12-19";
+    const when = time => new Date(date + "T" + time + ":00+08:00");
+    const members = Object.fromEntries(Array.from({length: 32}, (_, i) =>
+      [String(i + 1), {memberId: String(i + 1), gameName: "M" + (i + 1), active: true}]));
+    const record = {...draw, date, id: "new", lineReserveIdentity: draw.memberIdentity.reserves};
+    const tomorrowIds = ["16","17","18","19","20"];
+    const future = {...record, date: "2026-12-20", id: "future", lineReserveIdentity: tomorrowIds.map(snap)};
+    const fixture = {...legacy, members, memberIdentityVersion: 1, reservePoolVersion: 2,
+      reservePlanDate: date, reserveOriginalQueue: legacy.reserveQueue, reserveQueue: legacy.reserveQueue.slice(1),
+      tomorrowReserveDate: future.date, tomorrowReserveQueue: tomorrowIds, tomorrowReserveOriginalQueue: tomorrowIds,
+      reservePool: Object.keys(members).filter(id => !["8","13"].includes(id)), reserveUsedPool: ["8"],
+      reserveUses: [{date, memberId: "8", action: "skipped", member: "M8"}], history: [record, future]};
+    await mainRef.set(fixture);
+    const dry = await auth.migrate(a, null, when("08:00"));
+    const live = a.ref("guildDraw/reserveAuthority/live");
+    assert.ok(!(await live.get()).exists());
+    await auth.migrate(b, dry.fingerprint, when("08:00"));
+    assert.ok((await auth.migrate(a, dry.fingerprint, when("08:00"))).existing);
+    settings.privateReserve = true;
+    const migrated = (await live.get()).val();
+    for (const k of ["reservePool","reserveUsedPool","reserveUses","reserveQueue","tomorrowReserveQueue"]) {
+      assert.deepEqual(migrated[k], fixture[k]);
+    }
+    await mainRef.set({...fixture, reserveUses: [], reserveQueue: legacy.reserveQueue, reserveUsedPool: []});
+    assert.deepEqual((await live.get()).val(), migrated);
+    await mainRef.child("members/9/active").set(false);
+    assert.ok((await auth.reviewInputs(b)).changed.includes("9"));
+    await runtime.publish(a, settings, record, when("08:00"));
+    const go = await book(b, "!發船時間 立刻", when("09:00"));
+    await reply(a, go, when("09:00"));
+    const call = await book(a, "!補位 1 " + date, when("18:00"));
+    assert.equal(call.date, date, call.message.text);
+    assert.match(call.message.text, /Test9/u);
+    await mainRef.set(fixture);
+    for (const action of ["filled", "skipped"]) {
+      await assert.rejects(auth.operate(b, {action, date, expected: "9"}, when("18:00")), /鎖定/u);
+    }
+    await reply(b, call, when("18:01"));
+    await auth.operate(b, {action: "filled", date, expected: "9"}, when("18:02"));
+    await mainRef.set({...fixture, reserveUses: []});
+    const again = await book(a, "!補位 1", when("18:03"));
+    assert.match(again.message.text, /Test10/u);
+    await reply(b, again, when("18:03"));
+    const frozen = await auth.resolve(b, future, when("18:04"));
+    await assert.rejects(auth.resolve(b, {...future, memberIdentity:{...future.memberIdentity,
+      captain:snap("31")}}, when("18:04")), /不允許/u);
+    assert.deepEqual(frozen.memberIdentity.reserves.map(x => x.memberId), tomorrowIds);
+    assert.deepEqual((await live.child("reserveUsedPool").get()).val(), ["8", "9"]);
+    const [web, line] = await Promise.allSettled([
+      auth.operate(b, {action:"skipped", date, expected:"10"}, when("18:05")),
+      book(a, "!補位 1", when("18:05")),
+    ]);
+    if (web.status === "rejected") assert.match(web.reason.message, /鎖定/u);
+    assert.equal(line.status, "fulfilled");
+    assert.match(line.value.message.text, /Test11/u);
+    await reply(b, line.value, when("18:06"));
+    assert.equal((await live.child("reserveUses").get()).val().filter(u => u.memberId === "10").length,
+      web.status === "fulfilled" ? 1 : 0);
+    console.log("PASS simultaneous website skip and LINE call");
+    const midnight = new Date("2026-12-20T00:00:00+08:00");
+    await auth.sync(a, midnight);
+    assert.deepEqual((await live.child("reserveQueue").get()).val(), tomorrowIds);
+    await runtime.tick(b, settings, midnight);
+    assert.equal((await a.ref("guildDraw/sailingDays/" + date + "/status").get()).val(), "COMPLETED");
+    console.log("PASS migration, stale set, private lock, website consume, frozen list, rollover, completion");
+    console.log("Live bytes", Buffer.byteLength(JSON.stringify((await live.get()).val())));
+    const manualTime = new Date("2026-12-20T16:30:00+08:00");
+    const checkTime = new Date("2026-12-20T17:00:00+08:00");
+    await runtime.publish(a, settings, future, checkTime);
+    const manual = {date:future.date, action:"manual", reason:"fixture", time:+manualTime};
+    const plan = await admin.manage(b, settings, manual, "tester", checkTime);
+    await admin.manage(a, settings, {...manual, token:plan.token}, "tester", checkTime);
+    const cross = a.ref("guildDraw/sailingDays/" + future.date);
+    assert.equal((await cross.child("openAt").get()).val(),Date.parse("2026-12-21T01:30:00+08:00"));
+    await runtime.tick(b, settings, new Date("2026-12-22T00:00:00+08:00"));
+    assert.equal((await cross.child("status").get()).val(),"COMPLETED");
+    console.log("PASS manual T0, cross-midnight opening and D+2 close");
   } finally {
     await Promise.all(apps.map(app => deleteApp(app)));
   }
