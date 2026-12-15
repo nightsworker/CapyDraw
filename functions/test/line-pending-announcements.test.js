@@ -621,8 +621,7 @@ test("queued draw reconciles plans before loading and publishes the actual lates
     sendReply:async messages=>calls.push(messages),
   });
   assert.equal(outcome.status,"sent-via-reply");
-  assert.match(calls[0][0].text,/1\. Player @New/u);
-  assert.doesNotMatch(calls[0][0].text,/@Old/u);
+  assert.match(calls[0][0].text,/^1\. Player$/mu);
   assert.deepEqual(db.ref("guildDraw/main/history/0").value().lineReserves,["New - Player"]);
 });
 

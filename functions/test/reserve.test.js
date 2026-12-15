@@ -282,12 +282,16 @@ test("cold Firebase cache keeps reconciliation alive until server data arrives",
 
 test("queued LINE draw uses current plan while historical rendering stays frozen", () => {
   const r = record("2026-10-24", {reserves:["New - Current"], lineReserves:["Old - Frozen"]});
-  const rendered = renderPendingDraw(r, {type:"draw", message:{type:"textV2", text:"Tomorrow title\n\nOld reserve"}}, {}, "group");
+  const bindings = {
+    reserve: {playerName: "New - Current", lineGroupId: "group", lineUserId: "U_RESERVE"},
+  };
+  const rendered = renderPendingDraw(r, {type:"draw", message:{type:"textV2", text:"Tomorrow title\n\nOld reserve"}}, bindings, "group");
   assert.match(rendered.message.text, /^Tomorrow title\n\n/u);
-  assert.match(rendered.message.text, /1\. Current @New/u);
-  assert.doesNotMatch(rendered.message.text, /@Old/u);
+  assert.match(rendered.message.text, /^1\. Current$/mu);
+  assert.doesNotMatch(rendered.message.text, /Frozen|@New/u);
+  assert.equal(rendered.message.substitution, undefined);
   assert.deepEqual(rendered.reserveSnapshot.names, ["New - Current"]);
-  assert.match(buildDrawLineMessage(r, {}, "group").message.text, /1\. Frozen @Old/u);
+  assert.match(buildDrawLineMessage(r, {}, "group").message.text, /^1\. Frozen$/mu);
 });
 
 test("frontend loads daily planner and exposes active and used reserve pools", () => {

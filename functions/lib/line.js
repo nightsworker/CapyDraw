@@ -545,7 +545,7 @@ function buildDrawLineMessage(record, bindings, groupId, {useCurrentReserves = f
   const cabinLines = cabinMembers.map((name, index) =>
     `${index + 1}. ${renderMember(name, true)}`);
   const reserveLines = Array.isArray(reserves) ? reserves.map((name, index) =>
-    `${index + 1}. ${renderMember(name, true)}`) : [];
+    `${index + 1}. ${escapeTextV2Literal(normalizeLineMember(name).gameId)}`) : [];
   const lines = [
     captainLine,
     guardianLine,
