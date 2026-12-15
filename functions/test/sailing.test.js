@@ -381,6 +381,10 @@ test("multiple open dates reject; failed officer preflight cannot forge a receip
   await runtime.publish(db, settings, {...draw, date: "2026-12-18", id: "18"}, now("16:35"));
   await run(after("00:30"), "!發船時間 現在");
   assert.match((await run(after("10:00"), "!補位 2", "admin")).text, /無法確定/u);
+  const main = db.value.guildDraw.main;
+  main.reservePlanDate = "2026-12-18";
+  main.reserveCalls = {[D]: {confirmed: Object.fromEntries(main.reserveQueue.map(id => ["m" + id, "skipped"]))}};
+  assert.match((await run(after("10:01"), "!補位 2", "admin")).text, /2026-12-18/u);
 });
 
 test("previous-day website confirmation leaves current queue intact", async () => {
@@ -410,4 +414,17 @@ test("confirmed T0 survives off/on and republication", async () => {
   await runtime.publish(db, settings, draw, now("18:05"));
   assert.equal(state().t0, +now("10:00"));
   assert.ok(!state().cabinSentAt);
+});
+
+test("private receipt survives lost public projection; admin sees stuck or missing marker", async () => {
+  const {run, settings, db, state} = await setup();
+  await run(now("09:00"), "!發船時間 立刻");
+  await run(now("18:00"), "!補位 1", "admin");
+  const issue = async () => (await runtime.view(db, settings, now("18:01")))[0].issue;
+  db.value.guildDraw.main.reserveCalls[D] = {busy: true};
+  assert.match(await issue(), /補位鎖/u);
+  delete db.value.guildDraw.main.reserveCalls;
+  assert.match(await issue(), /缺少已呼叫/u);
+  assert.deepEqual((await run(now("18:02"), "!補位 1", "admin")).users, ["user9"]);
+  assert.ok(state().called.m8);
 });

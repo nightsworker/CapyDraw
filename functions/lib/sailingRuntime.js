@@ -161,7 +161,14 @@ async function reserve(db, settings, now, key, count) {
   const eligible = days.filter(s => s.t0 && now >= s.openAt &&
     (day(now) === s.date || day(s.openAt) === day(now)));
   if (days.some(s => s.events?.[key])) return {};
-  const open = eligible.filter(s => remaining(s).length);
+  let open = eligible.filter(s => remaining(s).length);
+  // Website confirmations live outside sailingDays. Only disambiguate
+  // overlapping dates; recheck the chosen day under the normal lock below.
+  if (open.length > 1) {
+    const rows = await Promise.all(open.map(s => read(callsRef(db, s.date))));
+    open = open.filter((s, i) => rows[i]?.busy || s.flight || remaining(s).some(id =>
+      !["filled", "skipped"].includes(rows[i]?.confirmed?.["m" + id])));
+  }
   if (eligible.length && !open.length) return reply("⚠️ 補位成員均已用盡，剩餘缺額請由管理員自行指派。");
   if (open.length > 1 || !days.length) return reply("⚠️ 無法確定補位航次日期，請管理員核對。");
   if (!open.length) {
@@ -271,13 +278,21 @@ async function finish(db, entry, result, now) {
 
 async function view(db, settings, now = new Date()) {
   const days = await Promise.all([-1, 0, 1].map(i => read(dayRef(db, nextDay(day(now), i)))));
-  return days.filter(s => s && s.group === pendingGroupKey(settings.defaultGroupId)).map(s => ({
-    date: s.date, captain: s.captain, effective: s.effective, takeoverAt: s.takeoverAt,
-    departAt: s.departAt, t0: s.t0, remindAt: s.remindAt, cabinSentAt: s.cabinSentAt,
-    openAt: s.openAt, called: Object.keys(s.called || {}).map(k => k.slice(1)),
-    reserves: s.reserves || [], status: s.status, issue: s.issue ||
-      (s.flight ? "發送中或待核對" : !s.departAt && s.status === "NEEDS_MANUAL_INTERVENTION" ?
-        "逾時未指定" : ""),
+  return Promise.all(days.filter(s => s && s.group === pendingGroupKey(settings.defaultGroupId)).map(async s => {
+    const row = await read(callsRef(db, s.date));
+    const missing = Object.keys(s.called || {}).some(key => !row?.called?.[key]);
+    const warning = s.flight ? "發送中或待核對：" + s.flight.kind + " " +
+      new Date(s.flight.startedAt).toLocaleString("zh-TW", {timeZone: "Asia/Taipei"}) :
+      row?.busy ? "補位鎖尚未解除，請核對通知與結算" :
+      missing ? "網站缺少已呼叫紀錄，請核對補位資料" : "";
+    return {
+      date: s.date, captain: s.captain, effective: s.effective, takeoverAt: s.takeoverAt,
+      departAt: s.departAt, t0: s.t0, remindAt: s.remindAt, cabinSentAt: s.cabinSentAt,
+      openAt: s.openAt, called: Object.keys(s.called || {}).map(k => k.slice(1)),
+      reserves: s.reserves || [], status: s.status,
+      issue: [s.issue, warning].filter(Boolean).join("；") ||
+        (!s.departAt && s.status === "NEEDS_MANUAL_INTERVENTION" ? "逾時未指定" : ""),
+    };
   }));
 }
 
