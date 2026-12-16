@@ -273,7 +273,7 @@
     return before.filter(ref => !state[key].includes(ref));
   }
   function consume(state, {expected, replaced = "", action = "filled", now = new Date(), pick = randomIndex,
-    previousDate = null} = {}) {
+      previousDate = null, rankedSkip = false} = {}) {
     if (!["filled", "skipped"].includes(action)) throw new Error("補位操作不正確。");
     ensure(state, {now, pick});
     const date = previousDate || state.reservePlanDate;
@@ -283,17 +283,18 @@
     let queue = state.reserveQueue;
     if (previousDate) {
       if (previousDate !== nextDay(state.reservePlanDate, -1) || !expected ||
-          !row?.called?.["m" + expected] || !Array.isArray(record?.lineReserveIdentity)) {
+          (!rankedSkip && !row?.called?.["m" + expected]) || !Array.isArray(record?.lineReserveIdentity)) {
         throw new Error("找不到前一日已呼叫的補位。");
       }
       queue = record.lineReserveIdentity.map(x => x.memberId)
-        .filter(id => !row.confirmed?.["m" + id] && !(record.reserveUses || []).some(u => u.memberId === id));
+        .filter(id => !row?.confirmed?.["m" + id] && !(record.reserveUses || []).some(u => u.memberId === id));
     }
-    if (!queue.length || (expected && queue[0] !== expected)) {
+    const position = rankedSkip && action === "skipped" ? queue.indexOf(expected) : 0;
+    if (!queue.length || (expected && queue[position] !== expected)) {
       throw new Error("補位名單已變更或無可用人選，請重新操作。");
     }
     if (replaced && (!record || !(record.cabin4 || []).includes(replaced))) throw new Error("替補對象必須是今日第四船艙成員。");
-    const ref = queue.shift();
+    const [ref] = queue.splice(position,1);
     if (identityMode(state)) {
       state.reserveCalls ||= {};
       const calls = state.reserveCalls[date] ||= {};

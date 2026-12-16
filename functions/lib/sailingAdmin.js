@@ -188,4 +188,16 @@ async function officers(db, settings, ids, commit) {
   return {list};
 }
 
-module.exports = {manage, officers, reconcile};
+async function startDate(db,input,now=new Date()) {
+  check(validDate(input.date) && input.date>day(now),"請選擇未公告的未來日期。");
+  const tx=await db.ref("guildDraw/lineSettings").transaction(settings=>{
+    if(settings===null) return null;
+    if(settings.privateReserve!==true || settings.sailing?.enabled ||
+        (settings.sailing?.startDate || null)!==input.previous) return;
+    return {...settings,sailing:{...settings.sailing,startDate:input.date}};
+  });
+  check(tx.committed && tx.snapshot.val()?.sailing?.startDate===input.date,"自動化已啟用或設定已變更，請重新核對。");
+  return {startDate:input.date};
+}
+
+module.exports = {manage, officers, reconcile,startDate};

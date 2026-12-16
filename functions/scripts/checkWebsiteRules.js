@@ -104,6 +104,18 @@ async function main() {
     assert.equal(after.reserveUses.length,1);
     assert.deepEqual((await root.child("main/history/1/reserveUses").get()).val(),after.reserveUses);
     assert.deepEqual(after.frozen,original.frozen);
+    await root.child("sailingDays/"+date).update({t0:+now-36000000,openAt:+now-3600000});
+    const runtime=require("../lib/sailingRuntime");
+    const settings=(await root.child("lineSettings").get()).val();
+    const line=()=>runtime.command(getDatabase(other),settings,
+      {source:{type:"group",groupId:settings.defaultGroupId,userId:"demo"},webhookEventId:"one"},
+      {command:"skip",args:"2"},now);
+    const web=send(q("reserve",2,{date,operation:"skipped",expected:after.reserveQueue[0],queue:after.reserveQueue,replaced:""}));
+    await Promise.all([web.catch(e=>assert.equal(e.status,409)),line()]);
+    await line();
+    assert.equal((await live.child("reserveUses").get()).val().length,2);
+    assert.equal((await root.child("main/history/1/reserveUses").get()).val().length,2);
+    console.log("PASS concurrent website skip and LINE skip + redelivery");
     assert.equal((await root.child("main/history/1/lineSendCount").get()).val(),1);
     console.log("PASS ON: atomic private draw, published freeze, LINE lock, replay and exactly one use");
   } finally {

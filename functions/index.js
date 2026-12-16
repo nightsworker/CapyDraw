@@ -1495,7 +1495,7 @@ async function processLineWebhookEventWithPending(event, payload, token) {
   return replyCollectorStorage.run(collector, async () => {
     const db = getDatabase();
     const parsed = planWebhookEvent(event).command;
-    const system = ["departure", "reserve"].includes(parsed?.command);
+    const system = ["departure", "reserve","skip","reserve-list"].includes(parsed?.command);
     let settings;
     const loadSettings = async () => settings ||= await gatedSettings(db, (await db.ref("guildDraw/lineSettings").get()).val());
     let command;
@@ -1819,6 +1819,7 @@ exports.getSailingDays = onRequest({region: REGION}, async (req, res) =>
     const settings = await gatedSettings(db, (await db.ref("guildDraw/lineSettings").get()).val());
     json(res, 200, {ok: true, enabled: settings.sailing?.enabled === true, privateReserve: settings.privateReserve,
       deputies: settings.sailing?.deputies || [],
+      startDate: settings.sailing?.startDate || null,
       days: await sailing.view(db, settings, new Date(), req.query.date)});
   }));
 
@@ -1842,7 +1843,9 @@ exports.manageSailing = onRequest({region: REGION}, async (req, res) =>
     } else {
       authority.check(settings.privateReserve === true &&
         (await db.ref("guildDraw/reserveAuthority/live/version").get()).val() === 1, "補位尚未遷移。");
-      if (input.action === "recoverPublication") {
+      if (input.action === "startDate") {
+        result = await sailingAdmin.startDate(db,input);
+      } else if (input.action === "recoverPublication") {
         result = await sailing.recoverPublication(db, settings, validateBackfillRecordId(input.recordId),
           input.date, data => logger[data.recoveryRequired ? "error" : "info"]("Draw publication settlement", data));
       } else if (input.action === "inputs") {

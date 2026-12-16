@@ -52,6 +52,8 @@ module.exports = async function browser(origin,db) {
     await js('window.messages=[];window.alert=x=>messages.push(x);window.confirm=()=>true;window.prompt=(q,d)=>q.includes("發船時間")?todayString()+" 15:00":q.includes("副會長")?"1012":q.includes("台灣時間")?d.trim()+" 15:01:00.000":"demo";$("lineSignInBtn").click()');
     await until('lineAdminAuthorized && privateReserve && reserveProjection && !$("drawBtn").disabled');
     console.log("PASS Chrome anonymous read-only -> local Google substitute");
+    await js('$("presidentSearch").value="1013";$("presidentSearch").oninput()');
+    assert.equal(await js('Array.from($("presidentMemberId").options).filter(o=>!o.hidden).length'),1);
     await js('$("drawDate").value=ReservePlans.nextDay(todayString());$("drawBtn").click()');
     await until('$("drawMessage").innerText.includes("抽籤完成")');
     const read = async key => (await db.ref("guildDraw/"+key).get()).val();
@@ -77,6 +79,9 @@ module.exports = async function browser(origin,db) {
     await js('$("reserveReview").click()');
     await until('messages.some(m=>m.includes("已完成"))');
     await js('$("officerSetup").click()');
+    await until('!!$("deputySearch")');
+    assert.ok(await js('$("deputyList").textContent.includes("已綁定")'));
+    await js('$("deputySearch").value="1012";$("deputySearch").oninput();$("deputyList").querySelector("input").click();$("voyageNext").click()');
     await until('messages.some(m=>m.includes("已儲存副會長"))');
     assert.deepEqual(await read("lineSettings/sailing/deputies"),["1012"]);
     await js('$("sailingRefresh").click()');
@@ -84,12 +89,27 @@ module.exports = async function browser(origin,db) {
       const selector = 'Array.from($("sailingStatus").querySelectorAll("button")).find(b=>b.textContent==="'+label+'")';
       await until('!!'+selector);
       await js(selector+".click()");
+      await until('!!$("vNote")');
+      if(label==="補登實際發船時間"){
+        await js('$("vH").value="15";$("vM").value="00";$("vReason").selectedIndex=1;$("vReason").dispatchEvent(new Event("input",{bubbles:true}))');
+        assert.ok(await js('$("vPreview").textContent.includes(ReservePlans.nextDay(todayString())+" 00:00")'));
+      } else {
+        await js('$("vNote").value="demo";if($("vMs")) $("vMs").value="123"');
+      }
+      await js('$("voyageNext").click()');
       await until('!('+selector+')');
     };
-    await action("人工確認已發船");
+    await call("Emulation.setDeviceMetricsOverride",{width:390,height:844,mobile:true,deviceScaleFactor:1});
+    await action("補登實際發船時間");
     await action("手動結航");
     assert.ok(await read("sailingDays/"+day()+"/completedAt"));
     await action("確認已送達");
+    await js('$("demoText").value="!補位名單 "+ReservePlans.nextDay(todayString(),-1);demoCommand("command")');
+    assert.ok(await js('$("demoReply").textContent.includes("已開放")'));
+    await js('$("demoText").value="!跳過 2 "+ReservePlans.nextDay(todayString(),-1);demoCommand("command")');
+    assert.ok(await js('$("demoReply").textContent.includes("第 2 位")'));
+    console.log("PASS mobile preview, cross-date command and list");
+    assert.equal((await read("sailingDays/"+nextDay(day(),-1)+"/t0"))%1000,123);
     assert.equal(await read("sailingDays/"+nextDay(day(),-1)+"/t0Source"),"verified-line");
     console.log("PASS Chrome member, inputs, deputies, manual T0, close, recovery");
   } finally {

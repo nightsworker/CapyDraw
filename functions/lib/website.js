@@ -231,6 +231,8 @@ function applyAtomic(root,q,now) {
     const options = {date:q.date,action:q.operation,expected:q.expected,replaced:q.replaced,
       closed:Boolean(root.sailingDays?.[q.date]?.completedAt)};
     if (priv) {
+      const voyage = root.sailingDays?.[q.date];
+      check(!voyage?.flight && !voyage?.issue && !voyage?.repair && !voyage?.retry,"航次送達狀態待核對。");
       authority.plan(live,options,now);
       if (old && !refresh) {
         const use = live.reserveUses.at(-1);

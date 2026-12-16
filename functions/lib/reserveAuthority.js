@@ -269,6 +269,7 @@ function plan(live, options, now) {
       !calls.busy && !calls.confirmed?.["m" + options.expected], "順位已處理、被鎖定或操作不正確。");
     check(!options.closed || calls.called?.["m" + options.expected], "已結航，只能核對已呼叫者。");
     plans.consume(working, {now, action: options.action, expected: options.expected,
+      rankedSkip: options.action === "skipped" && live.frozen[date]?.includes(options.expected),
       previousDate: date === today ? null : date, replaced: options.replaced || ""});
   }
   for (const k of fields) live[k] = working[k] ?? null;

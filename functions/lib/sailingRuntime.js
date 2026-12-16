@@ -195,6 +195,105 @@ async function nearby(db, settings, now, offset) {
     .map(date => read(dayRef(db, date))))).filter(s => active(s, settings));
 }
 
+function published(s,now) {
+  return s?.recordId && Date.parse(s.publishedAt) <= +now && (s.reserves || []).every(id=>s.names?.["m"+id]);
+}
+const uncertain = s => s.flight || s.issue || s.retry || s.repair;
+const openForSkip = (s,now) => s.t0 && s.openAt && now >= s.openAt && now < closeAt(s) && !s.completedAt;
+function listText(s,row,now) {
+  const pending = [];
+  const lines = (s.reserves || []).map((id,i)=>{
+    const k = "m"+id;
+    const label = (i+1)+". "+s.names[k];
+    const status = row?.confirmed?.[k] || s.used?.[k];
+    const called = s.called?.[k] || row?.called?.[k];
+    const uncertainCall = s.flight?.ids?.includes(id) || s.repair?.flight?.ids?.includes(id) ||
+      (row?.busy || uncertain(s)) && !called;
+    if (!status && !called && !uncertainCall) pending.push(label);
+    return label+" ｜ "+(status==="filled" ? "已補上" : status==="skipped" ? "已跳過" :
+      uncertainCall ? "異常待核對" : called ? "已呼叫，等待補上" : "尚未呼叫");
+  });
+  const closed = s.completedAt || s.openAt && now >= closeAt(s);
+  const ready = openForSkip(s,now) && !uncertain(s) && !row?.busy;
+  return ["補位名單 ｜ "+s.date,...lines,"開放時間（台灣）："+(s.openAt ? day(s.openAt)+" "+hm(s.openAt) : "未定"),
+    closed ? "已結航" : uncertain(s) || row?.busy ? "異常待核對" : ready ? "已開放" : "尚未開放",
+    "剩餘可呼叫："+(ready ? pending.length : 0)+" 人","下一位："+(ready && pending[0] || "暫無")].join("\n");
+}
+
+async function reserveTools(db,settings,parsed,now,key,event) {
+  const listing = parsed.command==="reserve-list";
+  const usage = "用法：!跳過 玩家名稱 或 !跳過 2 [YYYY-MM-DD]（原始第 2 位，不是人數）";
+  if (!listing && !parsed.args) return reply(usage);
+  if (!settings.privateReserve) return reply("尚未啟用私有補位。");
+  const match = /(?:^|\s+)(\d{4}-\d\d-\d\d)$/u.exec(parsed.args);
+  const date = listing ? parsed.args : match?.[1];
+  if (date && !validDate(date)) return reply("請輸入有效日期 YYYY-MM-DD。");
+  const today = day(now);
+  const dates = date ? [date] : [today,nextDay(today,-1),...(listing ? [nextDay(today)] : [])];
+  const days = (await Promise.all(dates.map(d=>read(dayRef(db,d)))))
+    .filter(s=>active(s,settings) && published(s,now) && dates.includes(s.date));
+  if (listing) {
+    const chosen = days.find(s=>openForSkip(s,now)) || days[0];
+    if (!chosen) return reply("沒有已發布的航次。");
+    return reply(listText(chosen,await authority.inspect(db,settings,chosen.date),now));
+  }
+  if (event.deliveryContext?.isRedelivery || days.some(s=>s.events?.[key])) return {};
+  const eligible = days.filter(s=>openForSkip(s,now));
+  if (!eligible.length) return reply("尚未開放補位、已結航或無已發布航次。");
+  if (eligible.length>1) return reply("請指定航次日期，例如 !跳過 2 "+today);
+  const s = eligible[0];
+  const query = parsed.args.slice(0,match?.index ?? parsed.args.length).trim();
+  const roster = s.reserves || [];
+  const ids = /^\d+$/u.test(query) ? roster.slice(Number(query)-1,Number(query)) :
+    roster.filter(id=>s.names["m"+id]===query);
+  if (ids.length!==1) return reply(ids.length ? "名稱重複，請指定原始順位。" : usage);
+  const expected = ids[0];
+  let message;
+  const tx = await db.ref("guildDraw").transaction(root=>{
+    message = null;
+    if (root===null) return null;
+    const policy = root.lineSettings;
+    const voyage = root.sailingDays?.[s.date];
+    const live = root.reserveAuthority?.live;
+    if (voyage?.events?.[key]) return;
+    if (!date && [today,nextDay(today,-1)].some(d=>d!==s.date &&
+        active(root.sailingDays?.[d],settings) && openForSkip(root.sailingDays[d],now))) {
+      message="請指定航次日期。";
+      return;
+    }
+    if (!policy?.privateReserve || policy.defaultGroupId!==settings.defaultGroupId ||
+        !decideLineSyncAccess(policy.defaultGroupId,event.source.groupId,policy.adminLineUserIds,event.source.userId).allowed ||
+        !active(voyage,policy) || !published(voyage,now) || !openForSkip(voyage,now) ||
+        voyage.recordId!==s.recordId || live?.records?.[s.date]?.id!==s.recordId ||
+        JSON.stringify(voyage.reserves)!==JSON.stringify(roster) ||
+        JSON.stringify(live?.frozen?.[s.date])!==JSON.stringify(roster) || uncertain(voyage)) {
+      message = busy;
+      return;
+    }
+    const done = live.reserveCalls?.[s.date]?.confirmed?.["m"+expected] || voyage.used?.["m"+expected];
+    if (done) {
+      message = done==="filled" ? "已補上，不可跳過。" : "已跳過，不重複處理。";
+      return;
+    }
+    try {
+      const site = require("./website");
+      site.applyAtomic(root,{action:"reserve",operation:"skipped",date:s.date,expected,replaced:"",
+        queue:site.queueFor(live,s.date)},now);
+      voyage.events = {...voyage.events,[key]:+now};
+      voyage.used = {...voyage.used,["m"+expected]:"skipped"};
+      advance(voyage,now);
+      voyage.nextDueAt=nextDue(voyage);
+      voyage.updatedAt=+now;
+      return root;
+    } catch {
+      message = busy;
+      return;
+    }
+  });
+  if (!tx.committed) return message ? reply(message) : {};
+  return reply(s.date+" 已跳過原始第 "+(roster.indexOf(expected)+1)+" 位："+s.names["m"+expected]);
+}
+
 async function command(db, settings, event, parsed, now = new Date()) {
   const {groupId, userId} = event.source;
   if (!groupId || groupId !== settings.defaultGroupId || !userId || event.source.type !== "group") {
@@ -202,10 +301,11 @@ async function command(db, settings, event, parsed, now = new Date()) {
   }
   if (!settings.sailing?.enabled) return reply("每日發船自動化尚未啟用。");
   const key = pendingEventKey(webhookEventId(event));
-  if (parsed.command === "reserve") {
+  if (["reserve","skip","reserve-list"].includes(parsed.command)) {
     if (!decideLineSyncAccess(settings.defaultGroupId, groupId, settings.adminLineUserIds, userId).allowed) {
       return reply("⚠️ 此指令僅限管理員使用。");
     }
+    if (parsed.command !== "reserve") return reserveTools(db,settings,parsed,now,key,event);
     const match = /^([1-5])(?:\s+(\S+))?$/u.exec(parsed.args);
     if (!match) return reply("⚠️ 請輸入有效的補位人數，例如「!補位 2」。");
     if (match[2] && !validDate(match[2])) return reply("⚠️ 請輸入有效日期 YYYY-MM-DD。");

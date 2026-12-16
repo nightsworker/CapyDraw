@@ -58,7 +58,19 @@ function html() {
       }
     })})};
   `;
+  const demo = `<div class="card"><button class="btn" onclick="demoCommand('open')">切換至今日開放補位（測試）</button>
+    <input id="demoText" value="!補位名單"><button class="btn" onclick="demoCommand('command')">本機模擬 LINE</button>
+    <pre id="demoReply"></pre></div><script>
+    async function demoCommand(mode){
+      try {
+        const result=await callLineAdminFunction("demo",{body:{mode,text:$("demoText").value}});
+        $("demoReply").textContent=result.text;
+        await showSailingDays();
+      } catch(err){$("demoReply").textContent=err.message}
+    }</script>`;
   return read("index.html").replace(/const firebaseConfig = [\s\S]*?const FUNCTIONS_BASE = [^;]+;/u,shim)
+    .replace('const clock=()=>Date.now();','const clock=()=>'+Number(now)+';')
+    .replace('<div id="sailingAdmin" hidden>','<div id="sailingAdmin" hidden>'+demo)
     .replace("<body>",'<body><strong>本機 DEMO ｜ 台灣時間固定 16:30 ｜ LINE 停用</strong>')
     .replaceAll(/https:\/\/[^"'\s<]+/gu,"/disabled");
 }
@@ -79,13 +91,30 @@ async function api(db,req,url) {
   case "/api/manageWebsite":
     return {schema:1,...await manage(db,q,user.uid,now)};
   case "/api/getLineBindings":
-    return {members:[],privateReserve:true};
+    return {members:Object.values((await db.ref("guildDraw/lineBindings").get()).val()).map(b=>({memberId:b.memberId,bound:true})),privateReserve:true};
+  case "/api/demo": {
+    if(q.mode==="open"){
+      const ref=sailing.dayRef(db,day(now));
+      const s=(await ref.get()).val();
+      if(s.t0) throw Error("已有 T0，請重新啟動預覽");
+      await ref.update({t0:+now-36000000,openAt:+now-3600000,remindAt:+now-7200000,
+        status:"REPLACEMENT_OPEN",called:{["m"+s.reserves[0]]:+now}});
+      await db.ref("guildDraw/reserveAuthority/live/reserveCalls/"+day(now)+"/called/m"+s.reserves[0]).set(+now);
+      return {text:"測試航次已開放，第 1 位已呼叫。"};
+    }
+    const parsed=require("../lib/line").parseBotCommand(q.text);
+    if(!["skip","reserve-list"].includes(parsed?.command)) throw Error("僅支援 !跳過 與 !補位名單");
+    const reply=await sailing.command(db,settings,{source:{type:"group",groupId:settings.defaultGroupId,userId:"demo"},
+      webhookEventId:randomUUID()},parsed,now);
+    return {text:reply.message?.text};
+  }
   case "/api/getLineGroups":
     return {groups:[]};
   case "/api/getSailingDays":
     return {days:await sailing.view(db,settings,now,url.searchParams.get("date")),
-      enabled:true,privateReserve:true,deputies:settings.sailing.deputies || []};
+      enabled:true,startDate:settings.sailing.startDate,privateReserve:true,deputies:settings.sailing.deputies || []};
   case "/api/manageSailing":
+    if(q.action==="startDate") return admin.startDate(db,q,now);
     if (q.action === "sync") return {projection:authority.projection(
       (await db.ref("guildDraw/reserveAuthority/live").get()).val())};
     if (q.action === "inputs") return authority.reviewInputs(db,q.fingerprint);

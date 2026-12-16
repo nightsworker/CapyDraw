@@ -170,6 +170,13 @@
       .result-line { grid-template-columns: 1fr; }
       th, td { font-size: 14px; }
     }
+    .voyageDialog{width:min(94vw,530px);max-height:90dvh;overflow:auto;border:0;border-radius:18px;padding:20px;color:inherit;background:var(--card,#fff)}
+    .voyageDialog::backdrop{background:#17203380}
+    .clockInputs{display:grid;grid-template-columns:repeat(auto-fit,minmax(86px,1fr));gap:8px;margin:12px 0}
+    #vPreview,.voyagePanel{white-space:pre-line;line-height:1.8;overflow-wrap:anywhere;background:#f2f7fa;color:#23364a;border-radius:12px;padding:14px;margin:12px 0}
+    #deputyList{max-height:40vh;overflow:auto}
+    #deputyList label{display:block;padding:9px}
+    #deputyList input{width:auto;margin-right:8px}
   </style>
 </head>
 <body>
@@ -234,7 +241,11 @@
           <input type="date" id="voyageDate">
           <button id="sailingRefresh" class="btn secondary small requires-line-admin">查看／更新每日發船狀態</button>
           <button id="officerSetup" class="btn secondary small requires-line-admin">核對會長／設定副會長</button>
-          <button id="reserveReview" class="btn secondary small requires-line-admin">補位遷移／資格差異預覽</button>
+          <details><summary>進階管理</summary>
+            <button id="reserveReview" class="btn secondary small requires-line-admin">補位遷移／資格差異預覽</button>
+            <label>發船自動化起始日（僅限已遷移、尚未啟用時）<input type="date" id="sailingStart"></label>
+            <button id="saveSailingStart" class="btn secondary small requires-line-admin">核對起始日</button>
+          </details>
           <div id="sailingStatus" class="current-result"></div>
         </div>
         <div class="draw-row"><h3>明日預定補位</h3><button class="btn secondary requires-auth" id="refreshTomorrowReservesBtn">刷新明日</button></div>
@@ -284,7 +295,8 @@
         <h2>高戰與特別日設定</h2>
         <p class="hint">高戰實際只保存 Member ID。請選擇剛好 6 位；重新排序或換人都不會修改歷史紀錄。</p>
         <div id="highWarMemberChoices" class="name-cloud"></div>
-        <label for="presidentMemberId" style="margin-top: 14px;">特別日固定守護</label>
+        <label for="presidentSearch" id="chiefCaption">會長／特別日固定守護</label>
+        <input type="search" id="presidentSearch" placeholder="搜尋會長遊戲暱稱">
         <select id="presidentMemberId" class="requires-member-master"></select>
       </div>
 
@@ -1452,6 +1464,8 @@
       setSelectOptions("presidentMemberId", active.map(member => member.memberId),
         "選擇特別日固定守護");
       $("presidentMemberId").value = state.presidentMemberId || "";
+      $("chiefCaption").textContent="目前會長／特別日固定守護："+displayMemberReference(state.presidentMemberId);
+      $("presidentSearch").value="";
 
       document.querySelectorAll("[data-edit-member]").forEach(button => {
         button.addEventListener("click", () => editMemberDetails(button.dataset.editMember));
@@ -1524,9 +1538,12 @@
       if (!user || !lineAdminAuthorized) return;
       try {
         const date = $("voyageDate").value;
-        const {days, enabled, privateReserve: migrated} = await callLineAdminFunction(
+        const {days, enabled, startDate, privateReserve: migrated} = await callLineAdminFunction(
           "getSailingDays" + (date ? "?date=" + encodeURIComponent(date) : ""), {method: "GET"});
         privateReserve = migrated;
+        $("sailingStart").value=startDate || "";
+        $("sailingStart").min=ReservePlans.nextDay(todayString());
+        $("sailingStart").disabled=enabled || !migrated;
         if (privateReserve) {
           await privatePlan({action:"sync"});
           renderReserveControls();
@@ -1534,23 +1551,23 @@
         if (user !== firebaseUser || !lineAdminAuthorized) return;
         const time = ms => ms ? new Date(ms).toLocaleString("zh-TW", {timeZone: "Asia/Taipei"}) : "—";
         box.textContent = enabled ? "每日發船（台灣時間）" : "自動化已關閉";
-        for (const s of days) {
-          const panel = document.createElement("div");
-          panel.className = "result-line";
-          panel.style.whiteSpace = "pre-line";
-          const confirmed = s.confirmed || {};
+        const order=[todayString(),ReservePlans.nextDay(todayString())];
+        for (const s of days.sort((a,b)=>(order.indexOf(a.date)<0?2:order.indexOf(a.date))-(order.indexOf(b.date)<0?2:order.indexOf(b.date)))) {
+          const panel=document.createElement("div");
+          panel.className="voyagePanel";
+          const confirmed=s.confirmed || {};
           const pending = s.reserves.filter(id => !confirmed["m" + id]);
           panel.textContent = [
-            s.date + " ｜ " + s.status + " " + s.issue,
+            (s.date===order[0]?"今日 ｜ ":s.date===order[1]?"明日 ｜ ":"")+s.date+" ｜ "+voyageLabel(s.status)+" ｜ "+(s.completedAt?"已結航":"未結航")+" "+(s.issue||""),
             "原船長：" + displayMemberReference(s.captain) + "　實際：" + displayMemberReference(s.effective) +
               (s.takeoverAt ? "（守護天使接替）" : ""),
-            "指定：" + time(s.departAt) + "　通知成功 T0：" + time(s.t0),
+            "預定發船："+time(s.departAt)+(s.t0Source==="manual"?"　人工補登 T0：":"　通知成功 T0：")+time(s.t0),
             "四艙提醒：" + time(s.remindAt) + "　已送：" + time(s.cabinSentAt),
             "補位開放：" + time(s.openAt),
             ...s.reserves.map((id, i) => (i + 1) + ". " + displayMemberReference(id) +
               (s.called.includes(id) ? " 已呼叫" : "") +
               ({filled: " 已補上", skipped: " 已跳過"}[confirmed["m" + id]] ||
-                (s.called.includes(id) ? " 待確認" : " 剩餘"))),
+                (s.called.includes(id) ? " 等待補上" : " 尚未呼叫"))),
           ].join("\n");
           box.append(panel);
           if (privateReserve) renderSailingActions(box, s, time);
@@ -1573,6 +1590,17 @@
       } catch (err) { box.textContent = err.message; }
     }
     $("sailingRefresh").addEventListener("click", showSailingDays);
+    $("saveSailingStart").onclick=async ()=>{
+      try {
+        const current=await callLineAdminFunction("getSailingDays",{method:"GET"});
+        if(current.enabled || !current.privateReserve) return alert("自動化啟用中或尚未完成遷移，不可變更起始日。");
+        const date=$("sailingStart").value;
+        if(!date || date<=todayString()) return alert("請選擇未來日期。");
+        if(!confirm("起始日："+(current.startDate || "未設定")+" → "+date+"。請確認尚未公告，儲存不會啟用自動化。")) return;
+        await callLineAdminFunction("manageSailing",{body:{action:"startDate",date,previous:current.startDate}});
+        await showSailingDays();
+      } catch(err){alert(err.message);}
+    };
     $("reserveReview").onclick = async () => {
       try {
         const {privateReserve: active} = await callLineAdminFunction("getSailingDays", {method:"GET"});
@@ -1589,12 +1617,121 @@
         alert("已完成，請核對資料。");
       } catch (err) { alert(err.message); }
     };
+    const voyageLabel = status => ({
+      WAITING_CAPTAIN:"等待船長指定", WAITING_GUARDIAN:"守護天使接替",
+      DEPARTURE_SCHEDULED:"已排定發船",DEPARTURE_NOTICE_PENDING:"等待發船通知",
+      DEPARTURE_NOTICE_SENT:"已發船",CABIN4_REMINDER_DUE:"等待四艙提醒",
+      REPLACEMENT_OPEN:"開放補位",REPLACEMENT_EXHAUSTED:"補位已用盡",
+      COMPLETED:"已結航",NEEDS_MANUAL_INTERVENTION:"等待管理員處理",synced:"核對完成"
+    })[status] || "待核對";
+    const taipei = ms => new Date(ms+28800000).toISOString().slice(0,23).replace("T"," ");
+    function sailingDialog(title,content,init) {
+      return new Promise(resolve=>{
+        const dialog=document.createElement("dialog");
+        dialog.className="voyageDialog";
+        dialog.innerHTML='<form method="dialog"><h3></h3>'+content+
+          '<div class="actions"><button class="btn" id="voyageNext" value="ok">核對內容</button>'+
+          '<button type="button" class="btn secondary" id="voyageCancel">取消</button></div></form>';
+        document.body.append(dialog);
+        dialog.querySelector("h3").textContent=title;
+        const read=init(dialog.querySelector("form"));
+        $("voyageCancel").onclick=()=>dialog.close();
+        dialog.onclose=()=>{
+          const value=dialog.returnValue==="ok" ? read() : null;
+          dialog.remove();
+          resolve(value);
+        };
+        dialog.showModal();
+      });
+    }
+
+    function voyageForm(s,label,name) {
+      const manual=name==="manual";
+      const timed=manual || name==="sent";
+      const precise=name==="sent";
+      const choices=(size)=>Array.from({length:size},(_,i)=>"<option>"+String(i).padStart(2,"0")+"</option>").join("");
+      const explanation="船長與守護天使未正常指定時間，且已核對遊戲內開船，才補登實際時間，接續四艙提醒及補位。正常以 LINE 通知成功為 T0。此處不模擬指令、不排未來時間、不控制遊戲，也不重發公告。";
+      return sailingDialog(label+" ｜ "+s.date,
+        (manual ? '<p class="hint">'+explanation+'</p>' : "")+
+        (timed ? '<label>台灣日期（Asia/Taipei）<input id="vDate" type="date" required></label>'+
+          '<div class="clockInputs"><label>時<select id="vH">'+choices(24)+'</select></label>'+
+          '<label>分<select id="vM">'+choices(60)+'</select></label>'+
+          (precise ? '<label>秒<select id="vS">'+choices(60)+'</select></label><label>毫秒<input id="vMs" type="number" min="0" max="999" required></label>' : "")+
+          '</div><button type="button" class="btn secondary small" id="vNow">現在時間</button><p id="vPreview"></p>' : "")+
+        (manual ? '<label>補登原因<select id="vReason" required><option value="">請選擇</option><option>船長及守護天使忘記設定</option><option>管理員已確認遊戲內開船</option><option>發船通知異常，已核對實際狀況</option><option>其他</option></select></label>' : "")+
+        '<label id="vExtra">原因或核對依據（勿填 Token）<input id="vNote" maxlength="300"></label>',form=>{
+          const clock=()=>Date.now();
+          function set(ms) {
+            const stamp=taipei(ms);
+            $("vDate").value=stamp.slice(0,10);
+            $("vH").value=stamp.slice(11,13);
+            $("vM").value=stamp.slice(14,16);
+            if(precise) {
+              $("vS").value=stamp.slice(17,19);
+              $("vMs").value=stamp.slice(20);
+            }
+          }
+          const value=()=>Date.parse($("vDate").value+"T"+$("vH").value+":"+$("vM").value+
+            (precise ? ":"+$("vS").value+"."+String(Number($("vMs").value)).padStart(3,"0") : ":00") + "+08:00");
+          const extra=()=>!manual || $("vReason").value==="其他";
+          function preview(){
+            $("vExtra").hidden=!extra();
+            $("vNote").required=extra();
+            if(!timed) return;
+            const ms=value();
+            const invalid=!Number.isFinite(ms) || ms>clock() || manual && $("vDate").value!==s.date;
+            $("vDate").setCustomValidity(invalid ? "請核對日期，不可晚於現在" : "");
+            $("vPreview").textContent=invalid ? "請核對日期與時間" : manual ?
+              "實際 T0："+taipei(ms)+"\n四艙提醒："+taipei(ms+28800000)+"\n開放補位："+taipei(ms+32400000) :
+              "核對送達："+taipei(ms);
+          }
+          if(timed){
+            set(s.flight?.acceptedAt || s.flight?.startedAt || clock());
+            $("vNow").onclick=()=>{set(clock());preview();};
+          }
+          form.oninput=preview;
+          preview();
+          return ()=>({...(timed ? {time:value()} : {}),reason:extra() ? $("vNote").value.trim() : $("vReason").value});
+        });
+    }
+
+    $("presidentSearch").oninput=()=>{
+      const term=$("presidentSearch").value.trim().toLowerCase();
+      for(const option of $("presidentMemberId").options) option.hidden=!option.text.toLowerCase().includes(term);
+    };
     $("officerSetup").onclick = async () => {
       try {
-        const {deputies} = await callLineAdminFunction("getSailingDays", {method:"GET"});
-        const raw = prompt("輸入全部副會長 Member ID（逗號分隔），下一步核對名單", deputies.join(","));
-        if (raw === null) return;
-        const body = {action:"officers", ids:raw.split(",").map(x => x.trim()).filter(Boolean)};
+        const {deputies}=await callLineAdminFunction("getSailingDays",{method:"GET"});
+        const ids=await sailingDialog("設定副會長",
+          '<p id="currentChief"></p><input type="search" id="deputySearch" placeholder="搜尋遊戲暱稱">'+
+          '<p id="chosenDeputies"></p><div id="deputyList"></div>',()=>{
+          const chosen=new Set(deputies);
+          const bound=new Set(lineBindingsCache.filter(m=>m.bound).map(m=>m.memberId));
+          const chief=state.presidentMemberId;
+          $("currentChief").textContent="會長："+displayMemberReference(chief)+"（變更請至名單設定）";
+          function draw(){
+            $("chosenDeputies").textContent="已選："+[...chosen].map(id=>displayMemberReference(id)).join("、");
+            $("deputyList").replaceChildren();
+            for(const id of new Set([...Object.keys(state.members),...chosen])){
+              const m=state.members[id];
+              const title=displayMemberReference(id);
+              if(!title.toLowerCase().includes($("deputySearch").value.toLowerCase())) continue;
+              const label=document.createElement("label");
+              const check=document.createElement("input");
+              check.type="checkbox"; check.value=id; check.checked=chosen.has(id);
+              check.disabled=!check.checked && (id===chief || !m?.active || !bound.has(id));
+              check.onchange=()=>{check.checked ? chosen.add(id) : chosen.delete(id);draw();};
+              label.append(check,title+" ｜ "+(m?.active?"啟用":"停用")+" ｜ "+(bound.has(id)?"已綁定":"⚠ 未綁定")+(id===chief?"（會長）":""));
+              $("deputyList").append(label);
+            }
+            $("voyageNext").disabled=!chosen.size || chosen.size>19 || chosen.has(chief);
+          }
+          $("deputySearch").oninput=draw;
+          draw();
+          return ()=>[...chosen];
+        });
+        if(!ids) return;
+        const body={action:"officers",ids};
         const {list} = await callLineAdminFunction("manageSailing", {body});
         const summary = list.map((m,i) => [i ? "副會長" : "會長", m.name, "#" + m.id,
           m.active ? "啟用" : "停用", m.bound ? "已綁定" : "未綁定", m.duplicate ? "重複綁定" : ""].join(" ")).join("\n");
@@ -1609,7 +1746,7 @@
       if (f) {
         const detail = document.createElement("div");
         detail.className = "hint";
-        detail.textContent = ["待核對", f.kind, "key: " + f.key, "版本 " + f.revision,
+        detail.textContent = ["待核對", ({departure:"發船通知",reserve:"補位",morning:"早安",takeover:"接替",cabin:"四艙",escalation:"人工介入"})[f.kind] || "通知", "key: " + f.key, "版本 " + f.revision,
           time(f.startedAt), "公告 " + (f.pendingId || "指令回覆"), f.outcome,
           f.active ? "執行保護中" : "已過保護期", ...(f.ids || []).map(id => displayMemberReference(id))].join(" ｜ ");
         box.append(detail);
@@ -1623,18 +1760,11 @@
           try {
             if (name === "hold") return alert("保持鎖定，未修改資料。");
             const body = {date:s.date, action:name, key:f?.key || s.repair, revision:f?.revision};
-            if (name === "manual" || name === "sent") {
-              const raw = prompt(name === "manual" ? "實際發船時間（台灣）YYYY-MM-DD HH:mm" :
-                "依據送達證據輸入台灣時間 YYYY-MM-DD HH:mm:ss.SSS",
-                f?.acceptedAt ? new Date(f.acceptedAt + 28800000).toISOString().slice(0,23).replace("T"," ") : s.date + " ");
-              if (!raw) return;
-              if (!/^\d{4}-\d\d-\d\d \d\d:\d\d(?::\d\d(?:\.\d{3})?)?$/.test(raw)) throw Error("時間格式不符");
-              body.time = Date.parse(raw.replace(" ","T") + "+08:00");
-            }
-            body.reason = prompt("操作原因／送達證據（請勿填入 Token）");
-            if (!body.reason) return;
+            const input=await voyageForm(s,label,name);
+            if(!input?.reason) return;
+            Object.assign(body,input);
             const preview = await callLineAdminFunction("manageSailing", {body});
-            const summary = [s.date, label, preview.status, "T0：" + time(preview.t0),
+            const summary = [s.date,label,voyageLabel(preview.status),body.time ? taipei(body.time) : "", "T0："+time(preview.t0),
               "四艙提醒：" + time(preview.remindAt), "補位開放：" + time(preview.openAt),
               body.reason, "確認以上資料？"].join("\n");
             if (!confirm(summary) || !confirm("再次確認「" + label + "」？此操作會留下稽核紀錄。")) return;
@@ -1651,7 +1781,7 @@
         action("暫不處理，保持鎖定", "hold");
       } else if (!s.completedAt) {
         if (s.t0) action("手動結航", "close");
-        else if (s.status === "NEEDS_MANUAL_INTERVENTION") action("人工確認已發船", "manual");
+        else if (s.status === "NEEDS_MANUAL_INTERVENTION") action("補登實際發船時間", "manual");
       }
     }
 
@@ -2728,6 +2858,7 @@
         const selectedHighWar = [...document.querySelectorAll(".high-war-member-checkbox:checked")]
           .map(input => input.value);
         const selectedPresident = $("presidentMemberId").value;
+        if(selectedPresident!==state.presidentMemberId && !confirm("確定變更會長為 "+displayMemberReference(selectedPresident)+"？")) return;
         try {
           await saveCloud("settings", {highWar:selectedHighWar,president:selectedPresident});
           setMessage("settingsMessage", "已用 Member ID 儲存高戰與特別日設定；history 未修改。", "ok");

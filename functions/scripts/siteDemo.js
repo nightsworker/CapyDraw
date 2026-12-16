@@ -20,7 +20,7 @@ async function seed(db,now) {
       !db.app.options.projectId.startsWith("demo-")) throw Error("Emulator only");
   const date = plans.day(now);
   const yesterday = plans.nextDay(date,-1);
-  const settings = {defaultGroupId:"demo-group",sailing:{enabled:true,startDate:yesterday}};
+  const settings = {defaultGroupId:"demo-group",adminLineUserIds:{demo:true},sailing:{enabled:true,startDate:yesterday}};
   const root = {main:fixture(),lineSettings:settings};
   root.lineBindings = Object.fromEntries(Object.keys(root.main.members).map(memberId =>
     ["m"+memberId,{memberId,lineGroupId:settings.defaultGroupId,lineUserId:"demo-"+memberId}]));
@@ -32,12 +32,19 @@ async function seed(db,now) {
   voyage.group = pendingGroupKey(settings.defaultGroupId);
   const prior = {...voyage,date:yesterday,recordId:"demo-prior",status:"DEPARTURE_NOTICE_PENDING",
     flight:{kind:"departure",key:"demo-flight",pendingId:"demo-pending",revision:0,startedAt:sailing.at(yesterday,"15:00")},
-    issue:"LINE 待核對"};
+    publishedAt:new Date(sailing.at(yesterday,"08:00")).toISOString(),issue:"LINE 待核對"};
   sailing.advance(voyage,now);
   root.sailingDays = {[date]:voyage,[yesterday]:prior};
   await db.ref("guildDraw").set(root);
   const preview = await authority.migrate(db,null,now);
   await authority.migrate(db,preview.fingerprint,now);
+  // Synthetic previous voyage supports cross-midnight commands after repair.
+  const stored = (await db.ref("guildDraw/reserveAuthority/live/records/"+date).get()).val();
+  await db.ref("guildDraw").update({
+    ["reserveAuthority/live/records/"+yesterday]:{...stored,date:yesterday,id:prior.recordId},
+    ["reserveAuthority/live/frozen/"+yesterday]:prior.reserves,
+    "main/history/1":{...record,id:prior.recordId,date:yesterday,lineSentAt:prior.publishedAt},
+  });
   await db.ref("guildDraw/lineSettings/privateReserve").set(true);
 }
 
