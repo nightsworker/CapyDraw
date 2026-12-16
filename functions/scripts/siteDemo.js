@@ -15,7 +15,7 @@ function fixture() {
     captainPool:ids,guardianPool:highWar,cabin4Pool:ids};
 }
 
-async function seed(db,now) {
+async function seed(db,now,scenario=false) {
   if (!/^127\.0\.0\.1:\d+$/.test(process.env.FIREBASE_DATABASE_EMULATOR_HOST || "") ||
       !db.app.options.projectId.startsWith("demo-")) throw Error("Emulator only");
   const date = plans.day(now);
@@ -23,7 +23,13 @@ async function seed(db,now) {
   const settings = {defaultGroupId:"demo-group",adminLineUserIds:{demo:true},sailing:{enabled:true,startDate:yesterday}};
   const root = {main:fixture(),lineSettings:settings};
   root.lineBindings = Object.fromEntries(Object.keys(root.main.members).map(memberId =>
-    ["m"+memberId,{memberId,lineGroupId:settings.defaultGroupId,lineUserId:"demo-"+memberId}]));
+    ["m"+memberId,{memberId,playerName:"測試"+memberId+" - 測試角色"+memberId,
+      lineGroupId:settings.defaultGroupId,lineUserId:"demo-"+memberId}]));
+  if (scenario) {
+    root.main.captainPool=["1007"];
+    settings.sailing.deputies=["1014"];
+    settings.adminLineUserIds={"demo-1013":true,"demo-1014":true};
+  }
   applyAtomic(root,{action:"draw",date,replaceId:null},now);
   const record = root.main.history[0];
   Object.assign(record,{lineSentAt: new Date(+now-3600000).toISOString(),lineSendCount:1,
@@ -35,9 +41,17 @@ async function seed(db,now) {
     publishedAt:new Date(sailing.at(yesterday,"08:00")).toISOString(),issue:"LINE 待核對"};
   sailing.advance(voyage,now);
   root.sailingDays = {[date]:voyage,[yesterday]:prior};
+  if (scenario) {
+    voyage.nextDueAt=require("../lib/sailingRuntime").nextDue(voyage);
+    root.sailingDays={[date]:voyage};
+  }
   await db.ref("guildDraw").set(root);
   const preview = await authority.migrate(db,null,now);
   await authority.migrate(db,preview.fingerprint,now);
+  if (scenario) {
+    await db.ref("guildDraw/lineSettings/privateReserve").set(true);
+    return;
+  }
   // Synthetic previous voyage supports cross-midnight commands after repair.
   const stored = (await db.ref("guildDraw/reserveAuthority/live/records/"+date).get()).val();
   await db.ref("guildDraw").update({

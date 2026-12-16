@@ -222,7 +222,10 @@ function listText(s,row,now) {
 
 async function reserveTools(db,settings,parsed,now,key,event) {
   const listing = parsed.command==="reserve-list";
-  const usage = "用法：!跳過 玩家名稱 或 !跳過 2 [YYYY-MM-DD]（原始第 2 位，不是人數）";
+  const fill = parsed.command==="fill";
+  const action = fill ? "filled" : "skipped";
+  const verb = fill ? "!補上" : "!跳過";
+  const usage = "用法："+verb+" 玩家名稱 或 "+verb+" 2 [YYYY-MM-DD]（原始第 2 位，不是人數）";
   if (!listing && !parsed.args) return reply(usage);
   if (!settings.privateReserve) return reply("尚未啟用私有補位。");
   const match = /(?:^|\s+)(\d{4}-\d\d-\d\d)$/u.exec(parsed.args);
@@ -240,7 +243,7 @@ async function reserveTools(db,settings,parsed,now,key,event) {
   if (event.deliveryContext?.isRedelivery || days.some(s=>s.events?.[key])) return {};
   const eligible = days.filter(s=>openForSkip(s,now));
   if (!eligible.length) return reply("尚未開放補位、已結航或無已發布航次。");
-  if (eligible.length>1) return reply("請指定航次日期，例如 !跳過 2 "+today);
+  if (eligible.length>1) return reply("請指定航次日期，例如 "+verb+" 2 "+today);
   const s = eligible[0];
   const query = parsed.args.slice(0,match?.index ?? parsed.args.length).trim();
   const roster = s.reserves || [];
@@ -272,15 +275,15 @@ async function reserveTools(db,settings,parsed,now,key,event) {
     }
     const done = live.reserveCalls?.[s.date]?.confirmed?.["m"+expected] || voyage.used?.["m"+expected];
     if (done) {
-      message = done==="filled" ? "已補上，不可跳過。" : "已跳過，不重複處理。";
+      message = done==="filled" ? "已補上，不可重複處理。" : "已跳過，不重複處理。";
       return;
     }
     try {
       const site = require("./website");
-      site.applyAtomic(root,{action:"reserve",operation:"skipped",date:s.date,expected,replaced:"",
-        queue:site.queueFor(live,s.date)},now);
+      site.applyAtomic(root,{action:"reserve",operation:action,date:s.date,expected,replaced:"",
+        queue:site.queueFor(live,s.date)},now,{rankedFill:fill});
       voyage.events = {...voyage.events,[key]:+now};
-      voyage.used = {...voyage.used,["m"+expected]:"skipped"};
+      voyage.used = {...voyage.used,["m"+expected]:action};
       advance(voyage,now);
       voyage.nextDueAt=nextDue(voyage);
       voyage.updatedAt=+now;
@@ -291,7 +294,7 @@ async function reserveTools(db,settings,parsed,now,key,event) {
     }
   });
   if (!tx.committed) return message ? reply(message) : {};
-  return reply(s.date+" 已跳過原始第 "+(roster.indexOf(expected)+1)+" 位："+s.names["m"+expected]);
+  return reply(s.date+(fill ? " 已補上" : " 已跳過")+"原始第 "+(roster.indexOf(expected)+1)+" 位："+s.names["m"+expected]);
 }
 
 async function command(db, settings, event, parsed, now = new Date()) {
@@ -301,7 +304,7 @@ async function command(db, settings, event, parsed, now = new Date()) {
   }
   if (!settings.sailing?.enabled) return reply("每日發船自動化尚未啟用。");
   const key = pendingEventKey(webhookEventId(event));
-  if (["reserve","skip","reserve-list"].includes(parsed.command)) {
+  if (["reserve","skip","fill","reserve-list"].includes(parsed.command)) {
     if (!decideLineSyncAccess(settings.defaultGroupId, groupId, settings.adminLineUserIds, userId).allowed) {
       return reply("⚠️ 此指令僅限管理員使用。");
     }

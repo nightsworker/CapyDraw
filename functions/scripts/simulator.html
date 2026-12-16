@@ -1,0 +1,124 @@
+<section class="card" id="lab">
+<style>
+#lab{background:#f0f7f6;color:#153e40;padding:16px;min-width:0}
+#lab :is(input,select,button){max-width:100%;width:auto;margin:3px;padding:8px;border:1px solid #aec9c7;border-radius:9px}
+#lab button,#lab input,#lab select{background:white;color:#12575c}
+#lab button{cursor:pointer}
+#lab button.primary{background:#116666;color:white}
+#lab fieldset{border:none;padding:0;min-width:0}
+#demoReply{max-height:340px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#dfebf6;border-radius:14px;padding:10px}
+#demoReply div{margin:6px 0;padding:8px;background:white;border-radius:12px;width:fit-content;max-width:93%}
+#demoReply .me{margin-left:auto;background:#c8f2be}
+#demoReply .sys{margin:auto;font-size:12px;color:#325369;background:transparent}
+#lab small{display:block;color:#536472}
+</style>
+<h3>本機航次演練 · LINE 模擬群</h3>
+<p>僅使用隔離資料。切換情境後按「重置」會清除本機演練進度。</p>
+<fieldset id="demoControls">
+<label>情境 <select id="demoCase" onchange="demoGuide()"></select></label>
+<button class="primary" onclick="demoCommand('reset')">重置並開始</button>
+<p id="demoGuide"></p>
+<strong id="demoClock">台灣時間</strong>
+<label>調整至 <input type="datetime-local" id="demoAt"></label>
+<button onclick="demoCommand('move',$('demoAt').value)">前往</button>
+<div id="demoSteps"></div>
+<label><input type="checkbox" checked id="demoAuto">前進時自動跑到期排程</label>
+<button onclick="demoCommand('tick')">執行排程</button>
+<small>取消勾選只移動時鐘，按「執行排程」才檢查當下到期項目。排程只排隊，請傳「早安」觸發 Reply。</small>
+<p id="demoPending"></p>
+<div id="demoReply" role="log"></div>
+<label>發言者 <select id="demoRole"><option>測試管理員</option></select></label>
+<label>模擬 Reply <select id="demoResult">
+<option value="success">成功</option><option value="fail">明確失敗</option>
+<option value="invalid">Invalid Mention（首個 @）</option><option value="timeout">Timeout／送達不明</option>
+</select></label>
+<div><input aria-label="群組訊息" id="demoText" value="早安" list="demoExamples" onkeydown="if(event.key==='Enter')demoCommand('command')">
+<datalist id="demoExamples"></datalist>
+<button class="primary" onclick="demoCommand('command')">送到模擬群</button></div>
+<small>!補位 2 只通知兩人；!補上 2、!跳過 2 指原始第 2 位，才會消耗資格。可於指令末加航次日期 YYYY-MM-DD。僅模擬發船相關指令與一般文字載訊，不連 AI。</small>
+</fieldset>
+<p id="demoError" role="alert"></p>
+<script>
+const scenarios={
+ full:["完整航次","前日 15:59 已抽籤 → +1 分鐘、早安發布 → 原船長指定 10:30 → 隔日 10:30 發言 → +8h 發言、+9h 補位，最後手動結航。"],
+ A:["船長指定","07:30 原船長輸入 !發船時間 9:30 → 到時傳早安，確認 T0。"],
+ B:["船長提醒","08:00 尚未設定 → 傳早安，查看船長提醒。"],
+ C:["守護接替","12:30 尚未設定 → 傳早安，改由守護天使指定時間。"],
+ D:["通知會長","14:01 仍未設定 → 傳早安，會長收到介入通知。"],
+ E:["人工補登","14:10 未出發 → 在下方補登實際時間，檢查 +8h、+9h。"],
+ F:["四艙提醒","T0 +8h → 傳早安，核對四艙五位成員。"],
+ G:["補位開放","T0 +9h → 會長輸入 !補位 1，確認只通知一位。"],
+ H:["補位進度","已開放 → 會長依序輸入 !補位 2、!補上 2、!跳過 1、!補位名單，觀察抽取池。"],
+ I:["跨午夜","昨日延遲到 15:30 才送達 → 今日 00:30 用 !補位 1 加昨日日期，核對昨日航次。"],
+ J:["異常核對","發船 Reply 逾時 → +10 分鐘，展開進階管理。依證據核對送達；不確定時保持鎖定。"]
+};
+function demoGuide() {document.getElementById("demoGuide").textContent=scenarios[document.getElementById("demoCase").value][1];}
+for(const [key,[name]] of Object.entries(scenarios)) document.getElementById("demoCase").add(new Option(key+" · "+name,key));
+document.getElementById("demoCase").value="A";
+demoGuide();
+for(const [label,value] of Object.entries({"+1 分":1,"+10 分":10,"+1 小時":60,"隔日":"next","T0 +8h":"8h","T0 +9h":"9h",
+ ...Object.fromEntries(["08:00","10:30","12:30","14:00","14:01","16:00"].map(t=>[t,t]))})) {
+ const btn=document.createElement("button");btn.textContent=label;btn.onclick=()=>demoCommand("move",value);
+ document.getElementById("demoSteps").append(btn);
+}
+for(const text of ["早安","有人嗎","!發船時間 10:30","!發船時間 現在","!補位 1","!補位 2","!補上 2","!跳過 2","!補位名單"])
+ document.getElementById("demoExamples").append(new Option(text,text));
+async function demoCommand(mode,value) {
+ const controls=$("demoControls");
+ if(controls.disabled)return;
+ controls.disabled=true;
+ $("demoError").textContent="";
+ const role=$("demoRole").value,scenario=$("demoCase").value;
+ if(mode==="reset"){
+  if(websiteSaving){controls.disabled=false; $("demoError").textContent="請等待儲存完成再重置。";return;}
+  window.demoResetting=true;
+ }
+ try {
+  const r=await callLineAdminFunction("demo",{body:{mode,value,scenario,role,auto:$("demoAuto").checked,
+   result:$("demoResult").value,text:$("demoText").value}});
+  window.demoTime=r.now;
+  $("demoAt").value=new Date(r.now+28800000).toISOString().slice(0,16);
+  $("demoClock").textContent="台灣 "+$("demoAt").value.replace("T"," ")+" ｜ 航次 "+r.date;
+  $("demoRole").replaceChildren(...Object.entries(r.roles).map(([k,v])=>new Option(v,k)));
+  if(mode==="reset"){
+   $("demoAuto").checked=true;
+   $("demoResult").value="success";
+   $("demoRole").value=["G","H","I"].includes(scenario)?"會長":scenario==="C"?"守護天使":"原船長";
+   $("demoText").value="早安";
+  } else if(r.roles[role]) $("demoRole").value=role;
+  $("demoPending").textContent="公告："+(r.pending.join(" ／ ")||"無")+" ｜ 可抽 "+r.pool+" 人 · 已用 ID："+(r.used.join("、")||"無");
+  const box=$("demoReply");
+  box.replaceChildren();
+  for(const row of r.logbook){
+   const bubble=document.createElement("div"),heading=document.createElement("small");
+   bubble.className=row.name.includes("喵餅")?"":row.name.includes(" · ")?"me":"sys";
+   heading.textContent=row.name+" ｜ "+row.time;
+   bubble.append(heading,row.text);box.append(bubble);
+  }
+  box.scrollTop=box.scrollHeight;
+  if(mode!=="inspect"){
+   await refreshFromCloud();
+   if(mode==="reset"){
+    publicSnapshot=clone((await dbRef.once("value")).val());
+    websiteStale=false;
+    $("drawDate").value=r.date;
+   }
+   $("voyageDate").value=r.date;
+   await showSailingDays();
+   render();
+  }
+ }catch(error){$("demoError").textContent=error.message;}
+ finally{
+  if(mode==="reset"){window.demoGeneration=(window.demoGeneration||0)+1;window.demoResetting=false;}
+  controls.disabled=false;
+ }
+}
+let demoVisible=false;
+new MutationObserver(()=>{
+ const visible=!$("sailingAdmin").hidden;
+ if(visible && !demoVisible)demoCommand("inspect");
+ demoVisible=visible;
+})
+ .observe(document.getElementById("sailingAdmin"),{attributes:true,attributeFilter:["hidden"]});
+</script>
+</section>

@@ -154,8 +154,8 @@ function commandResult(command, args) {
 
 function parseBotCommand(text) {
   const message = String(text || "").trim();
-  const tools = /^!(跳過|補位名單)(?=\s|$)/u.exec(message);
-  if (tools) return commandResult(tools[1]==="跳過" ? "skip" : "reserve-list",message.slice(tools[0].length).trim());
+  const tools = /^!(跳過|補上|補位名單)(?=\s|$)/u.exec(message);
+  if (tools) return commandResult(tools[1]==="跳過" ? "skip" : tools[1]==="補上" ? "fill" : "reserve-list",message.slice(tools[0].length).trim());
   const sailing = /^(?:[!！]發船時間|!補位)(?=\s|$)/u.exec(message);
   if (sailing) return commandResult(sailing[0] === "!補位" ? "reserve" : "departure",
     message.slice(sailing[0].length).trim());
@@ -227,7 +227,7 @@ function parseAdminBindArguments(args, message) {
 
 function extractBindingCommand(text) {
   const parsed = parseBotCommand(text);
-  if (!parsed || ["unknown", "help", "sync", "departure", "reserve","skip","reserve-list"].includes(parsed.command)) {
+  if (!parsed || ["unknown", "help", "sync", "departure", "reserve","skip","fill","reserve-list"].includes(parsed.command)) {
     return null;
   }
   const result = {type: parsed.command};
@@ -289,6 +289,7 @@ function buildBotHelpText({bindingLocked = false, isAdmin = false} = {}) {
       "!幫解除 <LINE名稱>",
       "替指定成員解除綁定",
       "!補位 2 [日期]：呼叫 2 人",
+      "!補上 2 [日期]：確認原始第 2 位已補上並消耗資格，也可指定遊戲暱稱",
       "!跳過 2 [日期]：只跳過原始第 2 位，也可指定遊戲暱稱",
       "!補位名單 [日期]：查詢公告順位與狀態（日期 YYYY-MM-DD）",
     );

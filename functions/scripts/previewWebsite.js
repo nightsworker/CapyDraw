@@ -25,6 +25,7 @@ const origin = "http://" + local + ":8787";
 const projectId = "demo-preview-"+randomUUID().slice(0,8);
 const secret = randomUUID();
 const now = new Date(day()+"T16:30:00+08:00");
+let sim;
 const read = file => fs.readFileSync(path.resolve(__dirname,"../..",file),"utf8");
 const scripts = ["history-publication-ui.js","line-schedules-ui.js","functions/lib/memberIdentity.js",
   "functions/lib/reservePlans.js","functions/lib/drawRoles.js"];
@@ -50,7 +51,9 @@ function html() {
       once:snapshot,on:async (event,fn) => {
         let last;
         const tick = async () => {
+          const generation=window.demoGeneration;
           const snap = await snapshot();
+          if(generation!==window.demoGeneration || window.demoResetting) return;
           const key = JSON.stringify(snap.val().websiteStamp || {});
           if (last !== key) { last = key; await fn(snap); }
         };
@@ -58,20 +61,12 @@ function html() {
       }
     })})};
   `;
-  const demo = `<div class="card"><button class="btn" onclick="demoCommand('open')">切換至今日開放補位（測試）</button>
-    <input id="demoText" value="!補位名單"><button class="btn" onclick="demoCommand('command')">本機模擬 LINE</button>
-    <pre id="demoReply"></pre></div><script>
-    async function demoCommand(mode){
-      try {
-        const result=await callLineAdminFunction("demo",{body:{mode,text:$("demoText").value}});
-        $("demoReply").textContent=result.text;
-        await showSailingDays();
-      } catch(err){$("demoReply").textContent=err.message}
-    }</script>`;
+  const demo = read("functions/scripts/simulator.html");
   return read("index.html").replace(/const firebaseConfig = [\s\S]*?const FUNCTIONS_BASE = [^;]+;/u,shim)
-    .replace('const clock=()=>Date.now();','const clock=()=>'+Number(now)+';')
-    .replace('<div id="sailingAdmin" hidden>','<div id="sailingAdmin" hidden>'+demo)
-    .replace("<body>",'<body><strong>本機 DEMO ｜ 台灣時間固定 16:30 ｜ LINE 停用</strong>')
+    .replace('const clock=()=>Date.now();','const clock=()=>window.demoTime || '+Number(sim.now)+';')
+    .replace('return ReservePlans.day();','return ReservePlans.day(window.demoTime || '+Number(sim.now)+');')
+    .replace('<div id="sailingAdmin" hidden>',()=>'<div id="sailingAdmin" hidden>'+demo)
+    .replace("<body>",'<body><strong>本機 DEMO ｜ 台灣虛擬時間 ｜ 無外部連線</strong>')
     .replaceAll(/https:\/\/[^"'\s<]+/gu,"/disabled");
 }
 
@@ -87,27 +82,13 @@ async function api(db,req,url) {
   }
   const q = JSON.parse(raw || "{}");
   const settings = (await db.ref("guildDraw/lineSettings").get()).val();
+  const now=sim.now;
   switch (url.pathname) {
   case "/api/manageWebsite":
     return {schema:1,...await manage(db,q,user.uid,now)};
   case "/api/getLineBindings":
     return {members:Object.values((await db.ref("guildDraw/lineBindings").get()).val()).map(b=>({memberId:b.memberId,bound:true})),privateReserve:true};
-  case "/api/demo": {
-    if(q.mode==="open"){
-      const ref=sailing.dayRef(db,day(now));
-      const s=(await ref.get()).val();
-      if(s.t0) throw Error("已有 T0，請重新啟動預覽");
-      await ref.update({t0:+now-36000000,openAt:+now-3600000,remindAt:+now-7200000,
-        status:"REPLACEMENT_OPEN",called:{["m"+s.reserves[0]]:+now}});
-      await db.ref("guildDraw/reserveAuthority/live/reserveCalls/"+day(now)+"/called/m"+s.reserves[0]).set(+now);
-      return {text:"測試航次已開放，第 1 位已呼叫。"};
-    }
-    const parsed=require("../lib/line").parseBotCommand(q.text);
-    if(!["skip","reserve-list"].includes(parsed?.command)) throw Error("僅支援 !跳過 與 !補位名單");
-    const reply=await sailing.command(db,settings,{source:{type:"group",groupId:settings.defaultGroupId,userId:"demo"},
-      webhookEventId:randomUUID()},parsed,now);
-    return {text:reply.message?.text};
-  }
+  case "/api/demo": return sim.run(q);
   case "/api/getLineGroups":
     return {groups:[]};
   case "/api/getSailingDays":
@@ -175,10 +156,12 @@ async function start() {
     await install(host,projectId);
     app = initializeApp({projectId,databaseURL:"http://"+host+"?ns="+projectId});
     const db = getDatabase(app);
-    await seed(db,now);
+    sim=require("./simulator").simulator(db,now);
+    if(process.argv.includes("--e2e")) await seed(db,now);
+    else await sim.run({mode:"reset",scenario:"A"});
     server = serve(db);
     await new Promise((resolve,reject)=>server.once("error",reject).listen(8787,local,resolve));
-    console.log("DEMO",origin,day(now),"16:30 Asia/Taipei. Ctrl+C to stop");
+    console.log("DEMO",origin,day(sim.now),"Asia/Taipei. Ctrl+C to stop");
     if (process.argv.includes("--e2e")) {
       await require("./siteBrowser")(origin,db);
       await close();

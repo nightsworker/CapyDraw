@@ -237,16 +237,26 @@
         <h3>今日補位</h3>
         <div id="reservePanel" class="current-result"></div>
         <div id="sailingAdmin" hidden>
-          <label for="voyageDate">查詢航次日期（空白顯示昨日、今日、明日）</label>
-          <input type="date" id="voyageDate">
-          <button id="sailingRefresh" class="btn secondary small requires-line-admin">查看／更新每日發船狀態</button>
-          <button id="officerSetup" class="btn secondary small requires-line-admin">核對會長／設定副會長</button>
-          <details><summary>進階管理</summary>
+          <h3>每日發船管理</h3>
+          <p class="hint">台灣時間｜切換航次查看船長、通知與補位進度。補登只記錄實際出發時間；結航後停止新通知。</p>
+          <div class="draw-row">
+            <button class="btn secondary small" data-voyage="-1">昨日</button>
+            <button class="btn secondary small" data-voyage="0">今日</button>
+            <button class="btn secondary small" data-voyage="1">明日</button>
+            <label>自訂航次日期 <input type="date" id="voyageDate"></label>
+            <button id="sailingRefresh" class="btn secondary small requires-line-admin">更新航次狀態</button>
+          </div>
+          <div id="sailingStatus" class="current-result">等待載入航次…</div>
+          <details><summary>進階管理（設定、遷移與異常送達修復）</summary>
+            <p class="hint">以會員 ID 核對通知對象；預覽資格差異不會直接套用。</p>
+            <button id="officerSetup" class="btn secondary small requires-line-admin">核對會長／設定副會長</button>
             <button id="reserveReview" class="btn secondary small requires-line-admin">補位遷移／資格差異預覽</button>
             <label>發船自動化起始日（僅限已遷移、尚未啟用時）<input type="date" id="sailingStart"></label>
             <button id="saveSailingStart" class="btn secondary small requires-line-admin">核對起始日</button>
+            <h4>異常送達修復</h4>
+            <p class="hint">先核對所選日期的群組紀錄。確認已送達只補結算；不確定時請保持鎖定。</p>
+            <div id="sailingRepairs"></div>
           </details>
-          <div id="sailingStatus" class="current-result"></div>
         </div>
         <div class="draw-row"><h3>明日預定補位</h3><button class="btn secondary requires-auth" id="refreshTomorrowReservesBtn">刷新明日</button></div>
         <div id="tomorrowReservePanel" class="current-result"></div>
@@ -953,7 +963,10 @@
       document.querySelectorAll(".requires-line-login").forEach(el => { el.disabled = !canUseLineLogin; });
       const canManageLine = canUseLineLogin && lineAdminAuthorized;
       $("sailingAdmin").hidden = !(firebaseUser && lineAdminAuthorized);
-      if ($("sailingAdmin").hidden) $("sailingStatus").replaceChildren();
+      if ($("sailingAdmin").hidden) {
+        $("sailingStatus").replaceChildren();
+        $("sailingRepairs").replaceChildren();
+      }
       document.querySelectorAll(".requires-line-admin").forEach(el => { el.disabled = !canManageLine; });
       $("automationTabBtn").style.display = lineAdminAuthorized ? "inline-flex" : "none";
       if (!lineAdminAuthorized && $("automationPanel").classList.contains("active")) {
@@ -1532,25 +1545,39 @@
       return payload;
     }
 
-    async function showSailingDays() {
+    let voyageRequest=0;
+    async function showSailingDays({projectionReady=false}={}) {
+      const request=++voyageRequest;
       const box = $("sailingStatus");
+      const repairs=$("sailingRepairs");
+      repairs.textContent="此日期目前無待修復項目。";
+      box.textContent="載入航次中…";
       const user = firebaseUser;
       if (!user || !lineAdminAuthorized) return;
       try {
-        const date = $("voyageDate").value;
+        const date = $("voyageDate").value ||= todayString();
         const {days, enabled, startDate, privateReserve: migrated} = await callLineAdminFunction(
           "getSailingDays" + (date ? "?date=" + encodeURIComponent(date) : ""), {method: "GET"});
+        if(request!==voyageRequest || user!==firebaseUser || !lineAdminAuthorized) return;
         privateReserve = migrated;
         $("sailingStart").value=startDate || "";
         $("sailingStart").min=ReservePlans.nextDay(todayString());
         $("sailingStart").disabled=enabled || !migrated;
-        if (privateReserve) {
+        if (privateReserve && !projectionReady) {
           await privatePlan({action:"sync"});
           renderReserveControls();
         }
-        if (user !== firebaseUser || !lineAdminAuthorized) return;
+        if (request!==voyageRequest || user !== firebaseUser || !lineAdminAuthorized) return;
         const time = ms => ms ? new Date(ms).toLocaleString("zh-TW", {timeZone: "Asia/Taipei"}) : "—";
         box.textContent = enabled ? "每日發船（台灣時間）" : "自動化已關閉";
+        if (!days.length) {
+          const draw=state.history.find(r=>r.date===date);
+          const reason=!enabled || (startDate && date<startDate) ? "自動化尚未啟用。" :
+            !draw ? "尚未抽籤。" : !getLinePublicationView(draw).published ?
+              "尚未正式公告。" : "所選日期沒有航次，請核對公告結算與起始日。";
+          box.textContent=date+" ｜ "+reason;
+          return;
+        }
         const order=[todayString(),ReservePlans.nextDay(todayString())];
         for (const s of days.sort((a,b)=>(order.indexOf(a.date)<0?2:order.indexOf(a.date))-(order.indexOf(b.date)<0?2:order.indexOf(b.date)))) {
           const panel=document.createElement("div");
@@ -1570,7 +1597,11 @@
                 (s.called.includes(id) ? " 等待補上" : " 尚未呼叫"))),
           ].join("\n");
           box.append(panel);
-          if (privateReserve) renderSailingActions(box, s, time);
+          if (privateReserve && (s.flight || s.repair)) {
+            panel.append(" · 請展開進階管理核對送達");
+            repairs.textContent=s.date;
+            renderSailingActions(repairs,s,time);
+          } else if (privateReserve) renderSailingActions(box, s, time);
           const expected = pending[0];
           if (s.date !== ReservePlans.nextDay(todayString(), -1) || !s.called.includes(expected)) continue;
           for (const [action, label] of [["filled", "補上"], ["skipped", "跳過"]]) {
@@ -1587,8 +1618,18 @@
             box.append(button);
           }
         }
-      } catch (err) { box.textContent = err.message; }
+      } catch (err) {
+        if(request===voyageRequest && firebaseUser===user && lineAdminAuthorized) {
+          box.textContent = "航次載入失敗："+err.message;
+          repairs.textContent="無法取得修復狀態，請重新查詢。";
+        }
+      }
     }
+    $("voyageDate").onchange=showSailingDays;
+    document.querySelectorAll("[data-voyage]").forEach(btn=>btn.onclick=()=>{
+      $("voyageDate").value=ReservePlans.nextDay(todayString(),Number(btn.dataset.voyage));
+      showSailingDays();
+    });
     $("sailingRefresh").addEventListener("click", showSailingDays);
     $("saveSailingStart").onclick=async ()=>{
       try {
@@ -1971,6 +2012,7 @@
         }
         lineBindingsCache = Array.isArray(result.members) ? result.members : [];
         renderLineBindings();
+        if(!$("sailingStatus").children.length) void showSailingDays({projectionReady:true});
         renderScheduleMemberOptions();
         renderHistory();
         setMessage("lineSettingsMessage", result.hasDefaultGroup ?

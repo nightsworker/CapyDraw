@@ -182,7 +182,7 @@ function queueFor(source,date) {
   return [];
 }
 
-function applyAtomic(root,q,now) {
+function applyAtomic(root,q,now,{rankedFill=false}={}) {
   const main = root.main;
   check(!main.history || Array.isArray(main.history), "歷史格式異常。");
   main.history ||= [];
@@ -233,7 +233,7 @@ function applyAtomic(root,q,now) {
     if (priv) {
       const voyage = root.sailingDays?.[q.date];
       check(!voyage?.flight && !voyage?.issue && !voyage?.repair && !voyage?.retry,"航次送達狀態待核對。");
-      authority.plan(live,options,now);
+      authority.plan(live,{...options,rankedFill},now);
       if (old && !refresh) {
         const use = live.reserveUses.at(-1);
         check(use.memberId === q.expected && use.date === q.date, conflict);

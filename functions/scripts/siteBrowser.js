@@ -52,6 +52,10 @@ module.exports = async function browser(origin,db) {
     await js('window.messages=[];window.alert=x=>messages.push(x);window.confirm=()=>true;window.prompt=(q,d)=>q.includes("發船時間")?todayString()+" 15:00":q.includes("副會長")?"1012":q.includes("台灣時間")?d.trim()+" 15:01:00.000":"demo";$("lineSignInBtn").click()');
     await until('lineAdminAuthorized && privateReserve && reserveProjection && !$("drawBtn").disabled');
     console.log("PASS Chrome anonymous read-only -> local Google substitute");
+    await until('$("voyageDate").value===todayString() && $("sailingStatus").textContent.includes("原船長")');
+    await js('document.querySelectorAll("[data-voyage]")[2].click()');
+    await until('$("sailingStatus").textContent.includes("尚未抽籤")');
+    await js('document.querySelectorAll("[data-voyage]")[1].click()');
     await js('$("presidentSearch").value="1013";$("presidentSearch").oninput()');
     assert.equal(await js('Array.from($("presidentMemberId").options).filter(o=>!o.hidden).length'),1);
     await js('$("drawDate").value=ReservePlans.nextDay(todayString());$("drawBtn").click()');
@@ -86,7 +90,7 @@ module.exports = async function browser(origin,db) {
     assert.deepEqual(await read("lineSettings/sailing/deputies"),["1012"]);
     await js('$("sailingRefresh").click()');
     const action = async label=>{
-      const selector = 'Array.from($("sailingStatus").querySelectorAll("button")).find(b=>b.textContent==="'+label+'")';
+      const selector = 'Array.from($("sailingAdmin").querySelectorAll("button")).find(b=>b.textContent==="'+label+'")';
       await until('!!'+selector);
       await js(selector+".click()");
       await until('!!$("vNote")');
@@ -103,6 +107,7 @@ module.exports = async function browser(origin,db) {
     await action("補登實際發船時間");
     await action("手動結航");
     assert.ok(await read("sailingDays/"+day()+"/completedAt"));
+    await js('document.querySelector("[data-voyage]").click()');
     await action("確認已送達");
     await js('$("demoText").value="!補位名單 "+ReservePlans.nextDay(todayString(),-1);demoCommand("command")');
     assert.ok(await js('$("demoReply").textContent.includes("已開放")'));
@@ -112,6 +117,77 @@ module.exports = async function browser(origin,db) {
     assert.equal((await read("sailingDays/"+nextDay(day(),-1)+"/t0"))%1000,123);
     assert.equal(await read("sailingDays/"+nextDay(day(),-1)+"/t0Source"),"verified-line");
     console.log("PASS Chrome member, inputs, deputies, manual T0, close, recovery");
+    const simulate=async (mode,value,role="一般會員",text="早安",result="success")=>{
+      const error=await js(`(async()=>{
+        const [mode,value,role,text,result]=${JSON.stringify([mode,value,role,text,result])};
+        if(mode==="reset") $("demoCase").value=value;
+        else $("demoRole").value=role;
+        $("demoText").value=text;
+        $("demoResult").value=result;
+        await demoCommand(mode,value);
+        return $("demoError").textContent;
+      })()`);
+      assert.equal(error,"",mode+" "+value+" "+error);
+      if(mode==="reset") assert.equal(await js("websiteStale"),false);
+    };
+    const voyage=()=>read("sailingDays/"+nextDay(day()));
+    await simulate("reset","full");
+    assert.ok(await js('$("sailingStatus").textContent.includes("尚未正式公告")'));
+    await simulate("move",1);
+    assert.equal(await voyage(),null);
+    await simulate("command");
+    assert.ok((await voyage())?.publishedAt);
+    await simulate("command",null,"一般會員","!發船時間 10:30");
+    assert.ok(!(await voyage()).departAt);
+    await simulate("command",null,"原船長","!發船時間 10:30");
+    assert.ok((await voyage()).departAt);
+    await simulate("move","next");
+    await simulate("move","10:30");
+    assert.ok(!(await voyage()).t0);
+    await simulate("command");
+    assert.ok((await voyage()).t0);
+    await simulate("move","8h");
+    await simulate("command");
+    assert.ok((await voyage()).cabinSentAt);
+    await simulate("move","9h");
+    await simulate("command",null,"會長","!補位 2");
+    assert.equal(Object.keys((await voyage()).called).length,2);
+    await simulate("command",null,"會長","!補上 2");
+    await simulate("command",null,"會長","!跳過 1");
+    assert.equal(Object.keys((await voyage()).used).length,2);
+    await action("手動結航");
+    assert.ok((await voyage()).completedAt);
+    console.log("PASS full day draw → Reply → T0 → cabin → reserve → close");
+    for(const code of "ABCDEFGHIJ") {
+      await simulate("reset",code);
+      const current=()=>read("sailingDays/"+day());
+      if(code==="A"){
+        await simulate("command",null,"原船長","!發船時間 現在","fail");
+        assert.ok(!(await current()).t0);
+        await simulate("command",null,"一般會員","早安","invalid");
+        assert.ok((await current()).t0);
+        assert.ok(await js('$("demoReply").textContent.includes("Invalid Mention")'));
+      }
+      if(code==="C"){
+        await simulate("command",null,"原船長","!發船時間 13:20");
+        assert.ok(!(await current()).departAt);
+        await simulate("command",null,"守護天使","!發船時間 13:20");
+        assert.ok((await current()).departAt);
+      }
+      if(code==="I"){
+        await simulate("command",null,"會長","!補位 1 "+day());
+        assert.equal(Object.keys((await current()).called).length,1);
+      }
+      if(code==="J"){
+        assert.ok((await current()).issue && !(await current()).t0);
+        await simulate("move",10);
+        await action("確認已送達");
+        assert.equal((await current()).t0Source,"verified-line");
+        await simulate("command");
+        assert.ok(!await js('$("demoReply").textContent.includes("今日發船時間到")'));
+      }
+      console.log("PASS scenario",code);
+    }
   } finally {
     ws?.close();
     chrome.kill();

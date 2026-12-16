@@ -171,7 +171,8 @@ async function gatedSettings(db, settings) {
     "請先完成補位遷移。");
   return settings;
 }
-const {enabled: sailingEnabled, rosterFor} = require("./lib/sailing");
+const {rosterFor} = require("./lib/sailing");
+const {handleSailingEvent} = require("./lib/sailingWebhook");
 const {day: sailingDay, nextDay: followingDay} = require("./lib/reservePlans");
 const {buildLineErrorLog} = require("./lib/lineApiDiagnostics");
 const {sendWithDrawMentionFallback} = require("./lib/lineDrawMentions");
@@ -1494,36 +1495,15 @@ async function processLineWebhookEventWithPending(event, payload, token) {
   const collector = {replyToken: event.replyToken, messages: [], successHooks: []};
   return replyCollectorStorage.run(collector, async () => {
     const db = getDatabase();
-    const parsed = planWebhookEvent(event).command;
-    const system = ["departure", "reserve","skip","reserve-list"].includes(parsed?.command);
     let settings;
     const loadSettings = async () => settings ||= await gatedSettings(db, (await db.ref("guildDraw/lineSettings").get()).val());
-    let command;
-    if (system) {
-      try {
-        command = await sailing.command(db, await loadSettings(), event, parsed);
-        if (command.message) collector.messages.push(command.message);
-      } catch {
-        logger.error("Sailing command requires verification");
-        collector.messages.push({type: "text", text: "⚠️ 作業結果無法確認，請聯絡管理員核對。"});
-      }
-    } else await processLineWebhookEvent(event, payload, token);
+    const handler = await handleSailingEvent(db,event,loadSettings,logger);
+    if (!handler.system) await processLineWebhookEvent(event, payload, token);
+    if (handler.command?.message) collector.messages.push(handler.command.message);
     const defaultGroupId = settings ? settings.defaultGroupId :
       (await db.ref("guildDraw/lineSettings/defaultGroupId").get()).val();
     const outcome = await consumePendingAnnouncements({
-      sailing: {
-        command,
-        filter: async () => {
-          const config = (await loadSettings()).sailing;
-          return item => sailingEnabled(item.occurrenceDate, config);
-        },
-        prepare: async (item, key, now) => sailing.prepare(db, await loadSettings(), item, key, now),
-        finish: (entry, result, now) => sailing.finish(db, entry, result, now),
-        receipt: (entry, now) => sailing.change(sailing.dayRef(db, entry.date), s => {
-          if (s.flight?.key === entry.key) s.flight.acceptedAt = +now;
-        }),
-        publish: async record => sailing.publish(db, await loadSettings(), record),
-      },
+      sailing: handler.hooks,
       logSettlement: data => logger[data.recoveryRequired ? "error" : "info"]("Draw publication settlement", data),
       db,
       event,

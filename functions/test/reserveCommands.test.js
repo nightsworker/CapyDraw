@@ -31,8 +31,26 @@ function setup(){
     {source:{type:"group",groupId:"G",userId},webhookEventId},parseBotCommand(text),now)).message?.text;
   return {s:db.value.guildDraw.sailingDays[date],db,run,live:()=>db.value.guildDraw.reserveAuthority.live};
 }
-for(const text of ["!跳過 2","!補位名單"]) test(text+" requires admin",async()=>{
+for(const text of ["!補上 2","!跳過 2","!補位名單"]) test(text+" requires admin",async()=>{
   assert.match(await setup().run(text,"other"),/管理員/);
+});
+for(const input of ["!補上 2","!補上 A B","!補上 2 "+date]) test(input+" filled exactly once",async()=>{
+  const {run,live}=setup();
+  assert.match(await run(input,"boss","same"),/已補上原始第 2 位：A B/);
+  assert.equal(await run(input,"boss","same"),undefined);
+  assert.match(await run("!跳過 2"),/已補上/);
+  assert.match(await run(input),/已補上/);
+  assert.deepEqual(live().reserveQueue,["1008","1010"]);
+  assert.deepEqual(live().frozen[date],["1008","1009","1010"]);
+  assert.ok(live().reserveUsedPool.includes("1009"));
+  assert.equal(live().reserveUses.length,1);
+  assert.match(await run("!補位名單"),/2. A B ｜ 已補上/);
+});
+test("cannot fill a skipped rank",async()=>{
+  const {run,live}=setup();
+  await run("!跳過 2");
+  assert.match(await run("!補上 2"),/已跳過/);
+  assert.equal(live().reserveUses.length,1);
 });
 test("skip usage and duplicate names never mutate",async()=>{
   const {s,run,live}=setup();
@@ -55,6 +73,7 @@ for(const text of ["!跳過 2","!跳過 A B","!跳過 2 "+date]) test(text+" con
 for(const patch of [{issue:"unknown"},{flight:{key:"x"}},{repair:{}},{retry:{}}]) test("skip blocked "+Object.keys(patch),async()=>{
   const {s,run}=setup();
   Object.assign(s,patch);
+  assert.match(await run("!補上 2"),/核對/);
   assert.match(await run("!跳過 2"),/核對/);
 });
 test("published list before opening but no action; unpublished hidden",async()=>{

@@ -211,11 +211,11 @@ async function consumePendingAnnouncements({
     const rejected = error.lineStatus >= 400 && error.lineStatus < 500 && error.lineStatus !== 408;
     await Promise.allSettled(flights.map(entry => sailing.finish(entry, rejected ? "failed" : "unknown", clock())));
     if (!rejected) prepared.cancelledIds.push(...flights.map(entry => entry.id).filter(Boolean));
-    await failDrawClaims(prepared.drawClaims, error, new Date());
+    await failDrawClaims(prepared.drawClaims, error, clock());
     if (claim.claimed) await settlePendingBatch(groupRef, claim, {
       cancelledIds: prepared.cancelledIds,
       releasedIds: [...prepared.releasedIds, ...prepared.ready.map((item) => item.id)],
-      sentAt: new Date().toISOString(),
+      sentAt: clock().toISOString(),
       error: String(error && (error.code || error.lineStatus || error.name) || "reply-failed"),
     });
     throw error;
