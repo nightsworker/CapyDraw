@@ -2,6 +2,7 @@
 
 const crypto = require("node:crypto");
 const plans = require("./reservePlans");
+const publicView = require("./publicReserve");
 const {validDate} = require("./sailing");
 const {isDrawPublishedToLine} = require("./drawKnowledge");
 const {createHistoryMemberSnapshot, memberPlayerName} = require("./memberIdentity");
@@ -37,7 +38,14 @@ function compact(record) {
 async function migrate(db, expected, now = new Date()) {
   const ref = db.ref(root);
   const prior = await read(ref.child("live/version"));
-  if (prior) return {ready: true, existing: true};
+  if (prior) {
+    await publicView.reconcile(db,now,true);
+    const live=await read(ref.child("live"));
+    const shown=await read(db.ref("guildDraw/main/publicReserve"));
+    check(live.publicVersion && shown?.sourceVersion===live.publicVersion &&
+      shown.today?.date===plans.day(now),"請核對公開投影版本及日期。");
+    return {ready: true, existing: true};
+  }
   const keys = [...fields, "history", "reservePlans"];
   const data = await Promise.all(keys.map(k => read(db.ref("guildDraw/main/" + k))));
   const source = Object.fromEntries(keys.map((k, i) => [k, data[i]]));
@@ -96,23 +104,33 @@ async function migrate(db, expected, now = new Date()) {
   const summary = {fingerprint, uses: uses.length, pool: all.length, records: Object.keys(archive.records).length};
   if (!expected) return {...summary, dryRun: true};
   check(expected === fingerprint, "遷移預覽已過期。");
+  publicView.bump(live);
   const tx = await ref.transaction(current => current ? undefined : {live, archive, fingerprint});
   check(tx.committed, "已有資料，禁止覆蓋。");
+  const saved=await publicView.publish(db,live,now);
+  check(saved?.snapshot.val()?.sourceVersion===live.publicVersion,"公開補位投影尚未就緒。");
   return {...summary, ready: true};
 }
 
 async function unlock(db, date, key, ids, now) {
-  const tx = await row(db, {privateReserve: true}, date).transaction(r => {
-    if (r === null) return null;
+  const tx = await db.ref(root+"/live").transaction(live => {
+    if (live === null) return null;
+    const r=live?.reserveCalls?.[date];
     if (!r || r.busy !== key) return;
     delete r.busy;
     for (const id of ids) {
       r.called ||= {};
       r.called["m" + id] = +now;
     }
-    return r;
+    return ids.length ? publicView.bump(live) : live;
   });
   check(tx.committed, "補位鎖已變更。");
+  if(ids.length) {
+    // Notification is already settled. A failed display write must not turn
+    // a confirmed delivery into a new LINE attempt or strand its repair lock.
+    await publicView.publish(db,tx.snapshot.val(),now)
+      .catch(()=>console.warn("Reserve projection awaiting version reconciliation"));
+  }
 }
 
 async function context(db) {
@@ -139,9 +157,10 @@ async function reviewInputs(db, fingerprint) {
   const tx = await ref.transaction(live => {
     if (live === null) return null;
     if (digest(live.inputs) !== digest(before) || Object.values(live.reserveCalls || {}).some(x => x.busy)) return;
-    return {...live, inputs};
+    return publicView.bump({...live, inputs});
   });
   check(tx.committed && tx.snapshot.val(), "設定衝突或補位正在處理");
+  await publicView.publish(db,tx.snapshot.val());
   return {updated:true};
 }
 
@@ -152,7 +171,7 @@ async function operate(db, options = {}, now = new Date()) {
   const tx = await ref.transaction(current => {
     failure = null;
     try {
-      return plan(current, options, now);
+      return current===null ? null : publicView.bump(plan(current, options, now));
     } catch (error) {
       failure = error;
       return;
@@ -161,6 +180,7 @@ async function operate(db, options = {}, now = new Date()) {
   if (failure) throw failure;
   const live = tx.snapshot.val();
   check(tx.committed && live?.version === 1, "尚未完成補位遷移。");
+  await publicView.publish(db,live,now);
   for (const [date, entry] of Object.entries(live.outbox || {})) {
     await db.ref(root + "/archive/days/" + date).set(entry);
     await ref.child("outbox/" + date).set(null);
@@ -180,7 +200,10 @@ async function resolve(db, record, now = new Date()) {
 
 async function sync(db, now) {
   const current = await read(db.ref(root + "/live/reservePlanDate"));
-  if (current === plans.day(now)) return {status: "current"};
+  if (current === plans.day(now)) {
+    await publicView.reconcile(db,now);
+    return {status: "current"};
+  }
   await operate(db, {}, now);
   return {status: "synced"};
 }

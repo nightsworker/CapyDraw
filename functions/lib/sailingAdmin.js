@@ -167,6 +167,7 @@ async function manage(db, settings, input, uid, now = new Date()) {
   check(state?.audit?.[id], "未完成交易。");
   if (state.repair) await reconcile(db, settings, date, state.repair, now);
   if(state.completedAt) await require("./sailingRuntime").cancelNotices(db,settings,state,now);
+  if(settings.privateReserve && state.completedAt) await require("./publicReserve").flushClose(db,date,now);
   return {status: state.status};
 }
 

@@ -49,7 +49,7 @@ async function seed(db,now,scenario=false) {
   const preview = await authority.migrate(db,null,now);
   await authority.migrate(db,preview.fingerprint,now);
   if (scenario) {
-    await db.ref("guildDraw/lineSettings/privateReserve").set(true);
+    await db.ref("guildDraw").update({"lineSettings/privateReserve":true,"main/publicReserveRequired":true});
     return;
   }
   // Synthetic previous voyage supports cross-midnight commands after repair.
@@ -59,7 +59,7 @@ async function seed(db,now,scenario=false) {
     ["reserveAuthority/live/frozen/"+yesterday]:prior.reserves,
     "main/history/1":{...record,id:prior.recordId,date:yesterday,lineSentAt:prior.publishedAt},
   });
-  await db.ref("guildDraw/lineSettings/privateReserve").set(true);
+  await db.ref("guildDraw").update({"lineSettings/privateReserve":true,"main/publicReserveRequired":true});
 }
 
 module.exports = {fixture,seed};

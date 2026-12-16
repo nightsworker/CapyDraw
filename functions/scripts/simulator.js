@@ -109,7 +109,7 @@ function targetTime(now,value,s) {
 }
 
 function simulator(db,start) {
-  if(process.env.FIREBASE_DATABASE_EMULATOR_HOST!=="127.0.0.1:19347" ||
+  if(!["127.0.0.1:19347","127.0.0.1:19357","127.0.0.1:19358"].includes(process.env.FIREBASE_DATABASE_EMULATOR_HOST) ||
       !db.app.options.projectId.startsWith("demo-preview-")) throw Error("Preview only");
   const ref=db.ref("guildDraw");
   const read=async()=> (await ref.get()).val();

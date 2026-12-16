@@ -20,15 +20,18 @@ const admin = require("../lib/sailingAdmin");
 const authority = require("../lib/reserveAuthority");
 
 const local = "127.0.0.1";
-const host = local + ":19347";
-const origin = "http://" + local + ":8787";
+const host = local + (process.argv.includes("--e2e")?":19357":":19358");
+const port=process.argv.includes("--e2e")?8797:8798;
+const origin = "http://" + local + ":"+port;
+const base="/CapyDraw/";
 const projectId = "demo-preview-"+randomUUID().slice(0,8);
 const secret = randomUUID();
 const now = new Date(day()+"T16:30:00+08:00");
 let sim;
-const read = file => fs.readFileSync(path.resolve(__dirname,"../..",file),"utf8");
-const scripts = ["history-publication-ui.js","line-schedules-ui.js","functions/lib/memberIdentity.js",
-  "functions/lib/reservePlans.js","functions/lib/drawRoles.js"];
+const pages=require("../../tools/pages");
+const {site}=pages.build(fs.mkdtempSync(path.join(os.tmpdir(),"capy-artifact-")));
+const read = file => fs.readFileSync(path.join(site,file),"utf8");
+const scripts = pages.assets.slice(1);
 
 // Only this in-memory copy gets a local popup substitute. No flag or login hook in index.html.
 function html() {
@@ -45,6 +48,8 @@ function html() {
     auth.GoogleAuthProvider = class {};
     const snapshot = async () => {
       const data = await (await fetch("/snapshot")).json();
+      window.demoTime=data.demoTime;
+      delete data.demoTime;
       return {val:()=>data};
     };
     const firebase = {initializeApp(){},auth,database:()=>({ref:()=>({
@@ -54,14 +59,14 @@ function html() {
           const generation=window.demoGeneration;
           const snap = await snapshot();
           if(generation!==window.demoGeneration || window.demoResetting) return;
-          const key = JSON.stringify(snap.val().websiteStamp || {});
+          const key = JSON.stringify([snap.val().websiteStamp,snap.val().publicReserve,window.demoTime]);
           if (last !== key) { last = key; await fn(snap); }
         };
         await tick(); setInterval(tick,500);
       }
     })})};
   `;
-  const demo = read("functions/scripts/simulator.html");
+  const demo = fs.readFileSync(path.join(__dirname,"simulator.html"),"utf8");
   return read("index.html").replace(/const firebaseConfig = [\s\S]*?const FUNCTIONS_BASE = [^;]+;/u,shim)
     .replace('const voyageNow=()=>Date.now();','const voyageNow=()=>window.demoTime || '+Number(sim.now)+';')
     .replace('await callLineAdminFunction("manageSailing", {body:{...body, token:preview.token}});',
@@ -116,7 +121,8 @@ function serve(db) {
     try {
       if ("http://"+req.headers.host !== origin || req.headers.origin && req.headers.origin !== origin) throw Error("local only");
       const url = new URL(req.url,origin);
-      const name = url.pathname.slice(1);
+      if(url.pathname==="/"){res.writeHead(302,{Location:base});return res.end();}
+      const name = url.pathname.startsWith(base)?url.pathname.slice(base.length):url.pathname.slice(1);
       if (!name || scripts.includes(name)) {
         res.setHeader("Content-Type",name ? "text/javascript; charset=utf-8" : "text/html; charset=utf-8");
         return res.end(name ? read(name) : html());
@@ -124,9 +130,10 @@ function serve(db) {
       if (name === "snapshot") {
         const snap = await fetch("http://"+host+"/guildDraw/main.json?ns="+projectId,{redirect:"error"});
         if (!snap.ok) throw Error("匿名讀取失敗");
-        return res.end(await snap.text());
+        return res.end(JSON.stringify({...await snap.json(),demoTime:+sim.now}));
       }
       if (name === "api/getReserveMode") return res.end(JSON.stringify({privateReserve:true}));
+      if(!name.startsWith("api/")){res.statusCode=404;return res.end();}
       res.end(JSON.stringify({ok:true,...await api(db,req,url)}));
     } catch (error) {
       res.statusCode = error.status || 400;
@@ -140,7 +147,7 @@ async function start() {
   const java = "C:/Program Files/Android/Android Studio/jbr/bin/java.exe";
   if (!fs.existsSync(jar)) throw Error("Missing cached RTDB Emulator 4.11.2");
   const temp = fs.mkdtempSync(path.join(os.tmpdir(),"capydraw-demo-"));
-  const child = spawn(fs.existsSync(java) ? java : "java",["-jar",jar,"--host",local,"--port","19347"],
+  const child = spawn(fs.existsSync(java) ? java : "java",["-jar",jar,"--host",local,"--port",host.split(":")[1]],
     {windowsHide:true,cwd:temp,stdio:"ignore"});
   process.env.FIREBASE_DATABASE_EMULATOR_HOST = host;
   let app,server;
@@ -163,10 +170,14 @@ async function start() {
     if(process.argv.includes("--e2e")) await seed(db,now);
     else await sim.run({mode:"reset",scenario:"A"});
     server = serve(db);
-    await new Promise((resolve,reject)=>server.once("error",reject).listen(8787,local,resolve));
-    console.log("DEMO",origin,day(sim.now),"Asia/Taipei. Ctrl+C to stop");
+    await new Promise((resolve,reject)=>server.once("error",reject).listen(port,local,resolve));
+    console.log("DEMO",origin+base,day(sim.now),"Asia/Taipei. Ctrl+C to stop");
     if (process.argv.includes("--e2e")) {
-      await require("./siteBrowser")(origin,db);
+      for(const file of ["functions/index.js","functions/test/admin.test.js","functions/scripts/previewWebsite.js",
+        ".env","functions/.env.capydraw-7f7de","AGENTS.md",".git/config"]){
+        for(const prefix of ["/",base]) if((await fetch(origin+prefix+file)).status!==404)throw Error(file);
+      }
+      await require("./siteBrowser")(origin+base,db);
       await close();
     } else process.once("SIGINT",close);
   } catch (error) {

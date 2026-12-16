@@ -292,6 +292,7 @@ function applyAtomic(root,q,now,{rankedFill=false}={}) {
     }
     main.history[main.history.indexOf(r)] = before;
   }
+  if(priv) require("./publicReserve").atomic(root,now);
   return result;
 }
 

@@ -8,6 +8,7 @@ const {advance, at, due, enabled, fromDraw, hm, remaining, setTime, settle, unav
 const {bindingMap, render} = require("./sailingMessages");
 const {closeAt, validDate} = require("./sailing");
 const authority = require("./reserveAuthority");
+const publicView = require("./publicReserve");
 const {drawClaimKey, roleDigest} = require("./drawLineDelivery");
 const {retrySettlement, report, HISTORICAL_SOURCE} = require("./drawReplySettlement");
 const {isDrawPublishedToLine} = require("./drawKnowledge");
@@ -47,6 +48,7 @@ async function change(ref, fn) {
     value = undefined;
     if (current === null || current === undefined) return null;
     const before = JSON.stringify(current);
+    const closed = current.completedAt;
     try {
       value = fn(current);
     } catch (error) {
@@ -54,6 +56,7 @@ async function change(ref, fn) {
       return;
     }
     current.nextDueAt = nextDue(current);
+    if (!closed && current.completedAt) current.publicClosePending=true;
     if (JSON.stringify(current) !== before) return current;
   });
   if (failure) throw failure;
@@ -191,6 +194,7 @@ async function tick(db, settings, now) {
   await Promise.all([today, nextDay(today, -1), nextDay(today, -2)].map(async date => {
     if (!enabled(date, settings.sailing)) return;
     const ref = dayRef(db, date);
+    if(settings.privateReserve) await publicView.flushClose(db,date,now);
     const deadline = await read(ref.child("nextDueAt"));
     if (!deadline || now < deadline) return;
     let s = await read(ref);
@@ -204,6 +208,7 @@ async function tick(db, settings, now) {
         current.updatedAt = +now;
       }));
     }
+    if(settings.privateReserve && s.completedAt) await publicView.flushClose(db,date,now);
     await queue(db, settings, s, now);
   }));
 }

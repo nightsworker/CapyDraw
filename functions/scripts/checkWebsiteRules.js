@@ -43,6 +43,7 @@ async function main() {
       await denied(await client("main","PATCH",{history:null}));
       await denied(await client("main","PUT",{},{"if-match":before.headers.get("etag")}));
       await denied(await client("main/members","DELETE"));
+      await denied(await client("main/publicReserve","PUT",{sourceVersion:9999}));
       await denied(await client("main/history","POST",{date}));
       for (const path of ["reserveAuthority","sailingDays","lineSettings","lineBindings",
         "linePendingAnnouncements","lineSchedules","siteWriter"]) {
@@ -102,6 +103,10 @@ async function main() {
     await send(skip);
     await send(skip);
     const after = (await live.get()).val();
+    const guest=await (await fetch(url("guildDraw/main/publicReserve"))).json();
+    assert.equal(guest.today.slots[0].status,"skipped");
+    assert.equal(guest.sourceVersion,after.publicVersion);
+    assert.doesNotMatch(JSON.stringify(guest),/nonce|claim|receipt|busy|audit|flight|lineUserId|adminUid/i);
     assert.equal(after.reserveUses.length,1);
     assert.deepEqual((await root.child("main/history/1/reserveUses").get()).val(),after.reserveUses);
     assert.deepEqual(after.frozen,original.frozen);

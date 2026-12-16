@@ -11,7 +11,7 @@ const {day,nextDay} = require("../lib/reservePlans");
 module.exports = async function browser(origin,db) {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(),"capydraw-chrome-"));
   const chrome = spawn("C:/Program Files/Google/Chrome/Application/chrome.exe",
-    ["--headless=new","--disable-background-networking","--no-first-run","--disable-sync",
+    ["--headless=new","--disable-popup-blocking","--disable-background-networking","--no-first-run","--disable-sync",
       "--remote-debugging-port=0","--user-data-dir="+temp,"about:blank"],{windowsHide:true,stdio:"ignore"});
   let ws;
   try {
@@ -48,9 +48,10 @@ module.exports = async function browser(origin,db) {
     await call("Page.navigate",{url:origin});
     await wait(500);
     await until('document.getElementById("membersTableWrap")?.innerText.includes("1001")');
+    const guest=word=>until('window.guest && !guest.closed && guest.document.getElementById("reservePanel")?.textContent.includes('+JSON.stringify(word)+') && guest.document.getElementById("sailingAdmin").hidden && !guest.document.querySelector("#reservePanel button:not([hidden])")');
     assert.ok(await js('$("drawBtn").disabled'));
     await js('window.messages=[];window.alert=x=>messages.push(x);window.confirm=()=>true;window.prompt=(q,d)=>q.includes("發船時間")?todayString()+" 15:00":q.includes("副會長")?"1012":q.includes("台灣時間")?d.trim()+" 15:01:00.000":"demo";$("lineSignInBtn").click()');
-    await until('lineAdminAuthorized && privateReserve && reserveProjection && !$("drawBtn").disabled');
+    await until('lineAdminAuthorized && privateReserve && state.publicReserve && !$("drawBtn").disabled');
     console.log("PASS Chrome anonymous read-only -> local Google substitute");
     await until('$("voyageDate").value===todayString() && $("sailingStatus").textContent.includes("原船長")');
     await js('document.querySelectorAll("[data-voyage]")[2].click()');
@@ -162,16 +163,26 @@ module.exports = async function browser(origin,db) {
     assert.ok(await js('getComputedStyle(document.querySelector(".voyagePanel")).backgroundColor==="rgb(19, 44, 57)"'));
     await simulate("command");
     assert.ok((await voyage()).openingSentAt);
+    await js('window.guest=window.open(location.href,"guest");true');
+    await guest("等待補位");
     assert.ok(await js('$("demoReply").textContent.includes("補位階段開始")'));
     await simulate("command",null,"會長","!補位 +2");
+    await guest("已呼叫");
     assert.equal(Object.keys((await voyage()).called).length,2);
     await simulate("command",null,"會長","!補上 2");
+    await guest("已補上");
     await simulate("command",null,"會長","!跳過 1");
+    await guest("已跳過");
     assert.equal(Object.keys((await voyage()).used).length,2);
     await simulate("command",null,"會長","!補位 3,5");
     assert.equal(Object.keys((await voyage()).called).length,4);
     await simulate("command",null,"會長","!補位名單");
     await simulate("move","10h");
+    await guest("補位已截止");
+    await guest("已補上");
+    console.log("PASS guest and admin independent identities live ranks, called, filled, skipped, closed");
+    await js('guest.close()');
+    await call("Page.bringToFront");
     assert.ok(await js('$("useReserveBtn").disabled && $("skipReserveBtn").disabled'));
     assert.ok(await js('$("demoClock").textContent.includes("自動結航")'));
     assert.ok((await voyage()).completedAt);

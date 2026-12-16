@@ -141,6 +141,14 @@ async function main() {
     assert.ok((await auth.migrate(a, dry.fingerprint, when("08:00"))).existing);
     settings.privateReserve = true;
     const migrated = (await live.get()).val();
+    const publicRef=mainRef.child("publicReserve");
+    const initialView=(await publicRef.get()).val();
+    assert.deepEqual(initialView.today.slots.map(s=>s.memberId),fixture.reserveOriginalQueue);
+    assert.deepEqual(initialView.tomorrow.slots.map(s=>s.memberId),tomorrowIds);
+    assert.equal(initialView.today.slots[0].status,"skipped");
+    assert.deepEqual(initialView.available,fixture.reservePool);
+    assert.deepEqual(initialView.used,fixture.reserveUsedPool);
+    console.log("MIGRATION bytes",Buffer.byteLength(JSON.stringify(initialView)),Buffer.byteLength(JSON.stringify(migrated)));
     for (const k of ["reservePool","reserveUsedPool","reserveUses","reserveQueue","tomorrowReserveQueue"]) {
       assert.deepEqual(migrated[k], fixture[k]);
     }
@@ -159,6 +167,7 @@ async function main() {
       await assert.rejects(auth.operate(b, {action, date, expected: "9"}, when("18:00")), /鎖定/u);
     }
     await reply(b, call, when("18:01"));
+    assert.equal((await publicRef.child("today/slots/1/status").get()).val(),"called");
     await auth.operate(b, {action: "filled", date, expected: "9"}, when("18:02"));
     await mainRef.set({...fixture, reserveUses: []});
     const again = await book(a, "!補位 +1", when("18:03"));
@@ -212,6 +221,7 @@ async function main() {
     console.log("PASS simultaneous website skip and LINE call");
     const midnight = new Date("2026-12-20T00:00:00+08:00");
     await auth.sync(a, midnight);
+    assert.equal((await publicRef.child("today/date").get()).val(),future.date);
     assert.deepEqual((await live.child("reserveQueue").get()).val(), tomorrowIds);
     await runtime.tick(b, settings, midnight);
     assert.equal((await a.ref("guildDraw/sailingDays/" + date + "/status").get()).val(), "COMPLETED");
@@ -232,6 +242,7 @@ async function main() {
       "existing");
     assert.deepEqual((await cross.get()).val(), completed);
     assert.equal(completed.completedAt,+manualTime+36000000);
+    assert.equal((await publicRef.child("today/closed").get()).val(),true);
     console.log("PASS manual T0, cross-midnight opening and ten-hour close");
   } finally {
     await Promise.all(apps.map(app => deleteApp(app)));

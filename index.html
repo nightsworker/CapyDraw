@@ -735,7 +735,6 @@
     let lineGroupsCache = [];
     let lineAdminAuthorized = false;
     let privateReserve = false;
-    let reserveProjection = null;
     let lineAdminSaving = false;
     let lineSchedulesCache = [];
     let tomorrowAutomationCache = { enabled: false, time: "21:00" };
@@ -887,6 +886,7 @@
         history: Array.isArray(parsed.history) ? parsed.history.map(normalizeRecord).filter(Boolean) : []
       };
       syncReserveState(normalized);
+      applyReserveProjection(normalized);
       return normalized;
     }
 
@@ -960,9 +960,12 @@
 
     let todayWindow=null;
     function updateAccessUi() {
+      for(const id of ["refreshReservesBtn","refreshTomorrowReservesBtn","useReserveBtn","skipReserveBtn","reserveReplaceSelect"])
+        if($(id)) $(id).hidden=!lineAdminAuthorized;
       const canWrite = cloudReady && receivedWebsiteSnapshot && firebaseUser && lineAdminAuthorized && !websiteSaving && !websiteStale;
       document.querySelectorAll(".requires-auth").forEach(el => { el.disabled = !canWrite; });
-      if(todayWindow && (!todayWindow.allowed || voyageNow()>=todayWindow.end)){
+      if((state.usePublicReserve && state.publicReserve?.today?.closed) ||
+          (todayWindow && (!todayWindow.allowed || voyageNow()>=todayWindow.end))){
         for(const id of ["useReserveBtn","skipReserveBtn"]) if($(id)) $(id).disabled=true;
       }
       document.querySelectorAll(".requires-auth-control").forEach(el => { el.disabled = !canWrite; });
@@ -1026,7 +1029,6 @@
           await new Promise(resolve => setTimeout(resolve,100));
         }
         if (state.websiteStamp?.version !== result.version) throw Error("資料同步逾時或已變更。");
-        if (privateReserve && ["draw","reserve"].includes(action)) await privatePlan({action:"sync"});
         render();
         return result;
       } catch (error) {
@@ -1090,6 +1092,12 @@
     }
 
     function renderReserveControls() {
+      const view=state.publicReserve;
+      if(state.reserveSyncing){
+        for(const id of ["reservePanel","tomorrowReservePanel","reservePoolView","reserveUsedPoolView"])
+          $(id).textContent="補位資料同步中，請稍後再確認。";
+        return;
+      }
       const record = state.history.find(r => r.date === todayString());
       const today = state.reservePlanDate || todayString();
       const tomorrow = state.tomorrowReserveDate || ReservePlans.nextDay(today);
@@ -1100,7 +1108,32 @@
         if (calls?.called?.["m" + state.reserveQueue[index]]) el.append("（LINE 已呼叫，待確認）");
       });
       if (calls?.busy) $("reservePanel").append("LINE 補位通知處理中或待核對");
-      if (!state.reserveQueue.length) return;
+      if(state.usePublicReserve){
+        const labels={waiting:"等待補位",called:"已呼叫",filled:"已補上",skipped:"已跳過"};
+        const drawSlots=(id,roster)=>{
+          const panel=$(id);
+          const actions=panel.querySelector(".line-actions");
+          panel.replaceChildren();
+          panel.append(roster.date+(roster.closed?" ｜ 補位已截止":""));
+          for(const slot of roster.slots||[]){
+            const row=document.createElement("div");
+            row.className="result-line";
+            row.textContent="第 "+slot.rank+" 順位｜"+slot.name+"｜"+labels[slot.status];
+            if(actions && slot.memberId===state.reserveQueue[0]) row.append(actions);
+            panel.append(row);
+          }
+          if(!roster.slots?.length)panel.append(" ｜ 尚無補位名單");
+        };
+        drawSlots("reservePanel",view.today);
+        drawSlots("tomorrowReservePanel",view.tomorrow);
+        for(const use of state.reserveUses.slice(-5)){
+          const note=document.createElement("div");
+          note.className="hint";
+          note.innerHTML=escapeHtml(formatDateTime(use.at))+"："+reserveUseDescription(use);
+          $("reservePanel").append(note);
+        }
+      }
+      if (!state.reserveQueue.length || !$("useReserveBtn") || !lineAdminAuthorized) return;
       const box = document.createElement("div");
       box.className = "pool-controls";
       box.innerHTML = `<div><label for="reserveReplaceSelect">替補對象（選填，按隊首 的「補上」確認）</label><select id="reserveReplaceSelect" class="requires-auth-control"><option value="">不指定替補對象</option>${(record ? record.cabin4 : []).map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join("")}</select></div>`;
@@ -1127,17 +1160,30 @@
     }
 
 
-    async function privatePlan(body, target = state) {
-      const {projection} = await callLineAdminFunction("manageSailing", {body});
-      reserveProjection = {reserveQueue:[], tomorrowReserveQueue:[], reserveUses:[],
-        reserveOriginalQueue:[], tomorrowReserveOriginalQueue:[],
-        reservePool:[], reserveUsedPool:[], ...projection};
-      applyReserveProjection(target);
-    }
-
     function applyReserveProjection(target) {
-      if (!privateReserve || !reserveProjection) return;
-      Object.assign(target, clone(reserveProjection));
+      const p=target.publicReserve;
+      target.usePublicReserve=privateReserve || target.publicReserveRequired===true;
+      target.reserveSyncing=false;
+      if(!target.usePublicReserve)return;
+      const today=todayString();
+      const valid=(d,date)=>d?.date===date && typeof d.closed==="boolean" &&
+        Array.isArray(d.slots||[]) && d.count===(d.slots||[]).length && (d.slots||[]).every((s,i)=>s?.rank===i+1 &&
+          typeof s.name==="string" && /^\d+$/.test(s.memberId) &&
+          ["waiting","called","filled","skipped"].includes(s.status));
+      target.reserveCalls={};
+      if(!target.usePublicReserve || p?.schemaVersion!==1 || !Number.isSafeInteger(p.sourceVersion) ||
+          !valid(p.today,today) || !valid(p.tomorrow,ReservePlans.nextDay(today))){
+        target.reserveSyncing=true;
+        for(const k of ["reservePool","reserveUsedPool","reserveQueue","reserveOriginalQueue",
+          "tomorrowReserveQueue","tomorrowReserveOriginalQueue","reserveUses"])target[k]=[];
+        return;
+      }
+      const ids=(d,remaining=false)=>(d.slots||[]).filter(s=>!remaining ||
+        ["waiting","called"].includes(s.status)).map(s=>s.memberId);
+      Object.assign(target,{reservePlanDate:today,tomorrowReserveDate:p.tomorrow.date,
+        reserveQueue:ids(p.today,true),reserveOriginalQueue:ids(p.today),
+        tomorrowReserveQueue:ids(p.tomorrow,true),tomorrowReserveOriginalQueue:ids(p.tomorrow),
+        reservePool:p.available||[],reserveUsedPool:p.used||[],reserveUses:p.uses||[]});
       for (const record of target.history) {
         const ids = record.date === target.reservePlanDate ? target.reserveOriginalQueue :
           record.date === target.tomorrowReserveDate ? target.tomorrowReserveOriginalQueue : null;
@@ -1146,8 +1192,7 @@
           record.memberIdentity.reserves = ids.map(id => createHistoryMemberSnapshot(target.members[id]));
           record.reserves = ids.map(id => legacyPlayerNameForReference(id, target));
         }
-        const uses = target.reserveUses.filter(use => use.date === record.date);
-        record.reserveUses = uses;
+        if(!record.reserveUses?.length)record.reserveUses = target.reserveUses.filter(use => use.date === record.date);
         record.reserveRemaining = (record.date === target.reservePlanDate ?
           target.reserveQueue : target.tomorrowReserveQueue).map(id => legacyPlayerNameForReference(id, target));
       }
@@ -1560,7 +1605,7 @@
 
     const voyageNow=()=>Date.now();
     let voyageRequest=0;
-    async function showSailingDays({projectionReady=false}={}) {
+    async function showSailingDays() {
       const request=++voyageRequest;
       const box = $("sailingStatus");
       const repairs=$("sailingRepairs");
@@ -1577,8 +1622,8 @@
         $("sailingStart").value=startDate || "";
         $("sailingStart").min=ReservePlans.nextDay(todayString());
         $("sailingStart").disabled=enabled || !migrated;
-        if (privateReserve && !projectionReady) {
-          await privatePlan({action:"sync"});
+        if (privateReserve) {
+          applyReserveProjection(state);
           renderReserveControls();
         }
         if (request!==voyageRequest || user !== firebaseUser || !lineAdminAuthorized) return;
@@ -2059,13 +2104,11 @@
         const result = await callLineAdminFunction("getLineBindings", { method: "GET" });
         lineAdminAuthorized = true;
         privateReserve = result.privateReserve === true;
-        if (privateReserve) {
-          await privatePlan({action:"sync"});
-          renderReserveControls();
-        }
+        applyReserveProjection(state);
+        renderReserveControls();
         lineBindingsCache = Array.isArray(result.members) ? result.members : [];
         renderLineBindings();
-        if(!$("sailingStatus").children.length) void showSailingDays({projectionReady:true});
+        if(!$("sailingStatus").children.length) void showSailingDays();
         renderScheduleMemberOptions();
         renderHistory();
         setMessage("lineSettingsMessage", result.hasDefaultGroup ?
@@ -3136,7 +3179,6 @@
         firebase.auth().onAuthStateChanged(user => {
           firebaseUser = user || null;
           lineAdminAuthorized = false;
-          reserveProjection = null;
           privateReserve = false;
           if (publicSnapshot) {
             state = normalizeState(clone(publicSnapshot));
@@ -3183,7 +3225,16 @@
       }
     }
 
+    function checkReserveDay() {
+      if(state?.usePublicReserve && state.publicReserve?.today?.date!==todayString()){
+        applyReserveProjection(state);
+        render();
+      }
+      const tomorrow=ReservePlans.nextDay(todayString());
+      setTimeout(checkReserveDay,Math.max(1000,Date.parse(tomorrow+"T00:00:00+08:00")-voyageNow()+100));
+    }
     function bootstrap() {
+      checkReserveDay();
       $("drawDate").value = todayString();
       initEvents();
       render();
