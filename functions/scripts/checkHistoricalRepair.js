@@ -28,6 +28,7 @@ async function main(dir) {
   try {
     const db = getDatabase(app);
     const root = db.ref("guildDraw");
+    const url = await require("./siteRules").install(host,projectId);
     check(!(await read(root)), "namespace-not-empty");
     await root.set(snapshot);
     equal(await read(root),snapshot,"restore-mismatch");
@@ -120,7 +121,13 @@ async function main(dir) {
     console.log("PASS 26 repairs, history/complete/anomalies/sending",totals,"zero other changes");
     for (const e of entries) check(await run(e) === "already-settled","duplicate");
     equal(await read(root),expected,"replay-changes");
-    // Reproduce an old browser's whole main.set in this isolated namespace only.
+    const staleWrite = await fetch(url("guildDraw/main"),{
+      method:"PUT",body:JSON.stringify(snapshot.main),redirect:"error",
+    });
+    check([401,403].includes(staleWrite.status),"legacy-write-permitted");
+    equal(await read(root),expected,"legacy-overwrite");
+    console.log("PASS anonymous stale main.set denied after 26 repairs; full fingerprint unchanged");
+    // Admin fault injection only; a real browser cannot do this.
     await root.child("main").set(snapshot.main);
     check(await blocked(),"overwritten-pilot");
     equal(await read(claim),proposal.sent,"private-claim-lost");

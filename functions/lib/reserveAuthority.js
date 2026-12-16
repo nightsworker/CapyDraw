@@ -147,94 +147,18 @@ async function reviewInputs(db, fingerprint) {
 
 // Bounded live planner. Never merge public reserve fields into this transaction.
 async function operate(db, options = {}, now = new Date()) {
-  const today = plans.day(now);
-  const tomorrow = plans.nextDay(today);
   const ref = db.ref(root + "/live");
   let failure;
   const tx = await ref.transaction(current => {
     failure = null;
     try {
-      return plan(current);
+      return plan(current, options, now);
     } catch (error) {
       failure = error;
       return;
     }
   });
   if (failure) throw failure;
-  function plan(live) {
-    if (live === null) return null;
-    check(live?.version === 1, "尚未完成私有補位遷移。");
-    check(live.inputs?.members, "會員規劃設定尚未遷移");
-    const ctx = {...live.inputs, members: {...live.inputs.members}};
-    live.records ||= {};
-    live.frozen ||= {};
-    live.reserveCalls ||= {};
-    const r = options.record;
-    if (r && [today, tomorrow].includes(r.date)) {
-      const old = live.records[r.date];
-      const prior = live.reserveCalls[r.date];
-      if (prior?.called || prior?.busy || prior?.confirmed) {
-        check(sameRoster(old, r), "已有補位紀錄，禁止覆蓋抽籤。");
-      }
-      check(!live.frozen[r.date] || sameRoster(old, r), "已公布名單不允許被覆蓋。");
-      if (!live.frozen[r.date]) live.records[r.date] = compact(r);
-    }
-    const history = Object.values(live.records).map(record => ({
-      ...record, memberIdentity: {...record.memberIdentity},
-      reserveUses: (live.reserveUses || []).filter(u => u.date === record.date),
-      ...(live.frozen[record.date] ? {lineSendCount: 1,
-        lineReserveIdentity: live.frozen[record.date].map(memberId => ({memberId}))} : {}),
-    }));
-    const oldest = plans.nextDay(today, -1);
-    // Move closed dates to an outbox atomically; a failed archive write is
-    // retried on the next operation. Outstanding locks remain in live.
-    for (const d of Object.keys(live.reserveCalls)) {
-      if (d >= oldest || live.reserveCalls[d].busy) continue;
-      live.outbox ||= {};
-      live.outbox[d] = {calls: live.reserveCalls[d],
-        uses: (live.reserveUses || []).filter(u => u.date === d)};
-      live.reserveUses = (live.reserveUses || []).filter(u => u.date !== d);
-      delete live.reserveCalls[d];
-    }
-    const working = {...ctx, ...pick(live, fields), history};
-    for (const key of ["records", "frozen"]) {
-      for (const date of Object.keys(live[key])) if (date < oldest) delete live[key][date];
-    }
-    check(working.reservePlanDate === today || working.tomorrowReserveDate === today,
-      "跨越多個未同步日期，請先核對補位池。");
-    plans.ensure(working, {now});
-    const todayCalls = live.reserveCalls[today];
-    if (r?.date === today && !live.frozen[today] && !todayCalls?.confirmed &&
-        !todayCalls?.called && !todayCalls?.busy) {
-      plans.refresh(working, today, {now});
-      working.reserveOriginalQueue = [...working.reserveQueue];
-      plans.ensure(working, {now});
-    }
-    const date = options.date || today;
-    const calls = live.reserveCalls[date] || {};
-    const original = d => (d === today ? working.reserveOriginalQueue : working.tomorrowReserveOriginalQueue) || [];
-    for (const d of [today, tomorrow]) {
-      if (live.frozen[d]) check(digest(original(d)) === digest(live.frozen[d]), "已發布名單與會員狀態衝突。");
-    }
-    if (options.freeze) {
-      check(r && [today, tomorrow].includes(r.date), "非當日或明日名單。");
-      live.frozen[r.date] = original(r.date);
-    }
-    if (options.action === "refresh") {
-      check(!live.frozen[date] && !calls.busy && !calls.called && !calls.confirmed, "已公布或已處理的補位不能刷新。");
-      plans.refresh(working, date, {now});
-      if (date === today) working.reserveOriginalQueue = [...working.reserveQueue];
-    } else if (options.action) {
-      check(["filled", "skipped"].includes(options.action) &&
-        typeof options.expected === "string" && /^\d+$/u.test(options.expected) &&
-        !calls.busy && !calls.confirmed?.["m" + options.expected], "順位已處理、被鎖定或操作不正確。");
-      check(!options.closed || calls.called?.["m" + options.expected], "已結航，只能核對已呼叫者。");
-      plans.consume(working, {now, action: options.action, expected: options.expected,
-        previousDate: date === today ? null : date, replaced: options.replaced || ""});
-    }
-    for (const k of fields) live[k] = working[k] ?? null;
-    return live;
-  }
   const live = tx.snapshot.val();
   check(tx.committed && live?.version === 1, "尚未完成補位遷移。");
   for (const [date, entry] of Object.entries(live.outbox || {})) {
@@ -274,5 +198,82 @@ async function inspect(db, settings, date) {
   return read(db.ref(root + "/archive/days/" + date + "/calls"));
 }
 
-module.exports = {base, row, unlock, migrate, operate, resolve, projection, sync, check, digest, inspect,
+function plan(live, options, now) {
+  const today = plans.day(now);
+  const tomorrow = plans.nextDay(today);
+  if (live === null) return null;
+  check(live?.version === 1, "尚未完成私有補位遷移。");
+  check(live.inputs?.members, "會員規劃設定尚未遷移");
+  const ctx = {...live.inputs, members: {...live.inputs.members}};
+  live.records ||= {};
+  live.frozen ||= {};
+  live.reserveCalls ||= {};
+  const r = options.record;
+  if (r && [today, tomorrow].includes(r.date)) {
+    const old = live.records[r.date];
+    const prior = live.reserveCalls[r.date];
+    if (prior?.called || prior?.busy || prior?.confirmed) {
+      check(sameRoster(old, r), "已有補位紀錄，禁止覆蓋抽籤。");
+    }
+    check(!live.frozen[r.date] || sameRoster(old, r), "已公布名單不允許被覆蓋。");
+    if (!live.frozen[r.date]) live.records[r.date] = compact(r);
+  }
+  const history = Object.values(live.records).map(record => ({
+    ...record, memberIdentity: {...record.memberIdentity},
+    reserveUses: (live.reserveUses || []).filter(u => u.date === record.date),
+    ...(live.frozen[record.date] ? {lineSendCount: 1,
+      lineReserveIdentity: live.frozen[record.date].map(memberId => ({memberId}))} : {}),
+  }));
+  const oldest = plans.nextDay(today, -1);
+  // Move closed dates to an outbox atomically; a failed archive write is
+  // retried on the next operation. Outstanding locks remain in live.
+  for (const d of Object.keys(live.reserveCalls)) {
+    if (d >= oldest || live.reserveCalls[d].busy) continue;
+    live.outbox ||= {};
+    live.outbox[d] = {calls: live.reserveCalls[d],
+      uses: (live.reserveUses || []).filter(u => u.date === d)};
+    live.reserveUses = (live.reserveUses || []).filter(u => u.date !== d);
+    delete live.reserveCalls[d];
+  }
+  const working = {...ctx, ...pick(live, fields), history};
+  for (const key of ["records", "frozen"]) {
+    for (const date of Object.keys(live[key])) if (date < oldest) delete live[key][date];
+  }
+  check(working.reservePlanDate === today || working.tomorrowReserveDate === today,
+    "跨越多個未同步日期，請先核對補位池。");
+  plans.ensure(working, {now});
+  const todayCalls = live.reserveCalls[today];
+  if (r?.date === today && !live.frozen[today] && !todayCalls?.confirmed &&
+      !todayCalls?.called && !todayCalls?.busy) {
+    plans.refresh(working, today, {now});
+    working.reserveOriginalQueue = [...working.reserveQueue];
+    plans.ensure(working, {now});
+  }
+  const date = options.date || today;
+  const calls = live.reserveCalls[date] || {};
+  const original = d => (d === today ? working.reserveOriginalQueue : working.tomorrowReserveOriginalQueue) || [];
+  for (const d of [today, tomorrow]) {
+    if (live.frozen[d]) check(digest(original(d)) === digest(live.frozen[d]), "已發布名單與會員狀態衝突。");
+  }
+  if (options.freeze) {
+    check(r && [today, tomorrow].includes(r.date), "非當日或明日名單。");
+    live.frozen[r.date] = original(r.date);
+  }
+  if (options.action === "refresh") {
+    check(!live.frozen[date] && !calls.busy && !calls.called && !calls.confirmed, "已公布或已處理的補位不能刷新。");
+    plans.refresh(working, date, {now});
+    if (date === today) working.reserveOriginalQueue = [...working.reserveQueue];
+  } else if (options.action) {
+    check(["filled", "skipped"].includes(options.action) &&
+      typeof options.expected === "string" && /^\d+$/u.test(options.expected) &&
+      !calls.busy && !calls.confirmed?.["m" + options.expected], "順位已處理、被鎖定或操作不正確。");
+    check(!options.closed || calls.called?.["m" + options.expected], "已結航，只能核對已呼叫者。");
+    plans.consume(working, {now, action: options.action, expected: options.expected,
+      previousDate: date === today ? null : date, replaced: options.replaced || ""});
+  }
+  for (const k of fields) live[k] = working[k] ?? null;
+  return live;
+}
+
+module.exports = {base, row, unlock, migrate, operate, plan, resolve, projection, sync, check, digest, inspect,
   reviewInputs, sameRoster};

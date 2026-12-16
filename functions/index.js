@@ -9,7 +9,7 @@ const logger = require("firebase-functions/logger");
 const {initializeApp} = require("firebase-admin/app");
 const {getAuth} = require("firebase-admin/auth");
 const {getDatabase, ServerValue} = require("firebase-admin/database");
-const {assertAdminUid} = require("./lib/admin");
+const {verifyAdmin} = require("./lib/admin");
 const {
   generateMiaobingAiReply,
   planMiaobingAiTrigger,
@@ -62,7 +62,6 @@ const {
 const {
   hasActivatedMembersMaster,
   normalizeMembersMaster,
-  updateHistoryLineNameSnapshots,
 } = require("./lib/memberIdentity");
 const {
   buildBindingProfileUpdates,
@@ -165,7 +164,6 @@ const sailing = require("./lib/sailingRuntime");
 const {report: reportSettlement} = require("./lib/drawReplySettlement");
 const authority = require("./lib/reserveAuthority");
 const sailingAdmin = require("./lib/sailingAdmin");
-const {validDate} = require("./lib/sailing");
 
 async function gatedSettings(db, settings) {
   if (settings?.privateReserve !== true) return {...settings, privateReserve: false, sailing: null};
@@ -184,8 +182,11 @@ const {
 
 initializeApp();
 
+const website = require("./lib/website");
 async function loadGuildMemberRecords(db = getDatabase()) {
-  const main = (await db.ref("guildDraw/main").get()).val() || {};
+  const fields = ["members", "memberIdentityVersion", "guildMembers"];
+  const main = Object.fromEntries(await Promise.all(fields.map(async key =>
+    [key, (await db.ref("guildDraw/main/" + key).get()).val()])));
   const members = normalizeMembersMaster(main.members);
   return hasActivatedMembersMaster(main) ? members : main.guildMembers || [];
 }
@@ -220,11 +221,7 @@ function applyAdminCors(req, res) {
 }
 
 async function requireAdmin(req) {
-  const match = String(req.get("authorization") || "").match(/^Bearer\s+(.+)$/i);
-  if (!match) throw Object.assign(new Error("缺少 Firebase ID Token。"), {status: 401});
-  const decoded = await getAuth().verifyIdToken(match[1]);
-  assertAdminUid(decoded.uid, ADMIN_UID.value());
-  return decoded;
+  return verifyAdmin(req.get("authorization"),token => getAuth().verifyIdToken(token),ADMIN_UID.value());
 }
 
 async function withAdminRequest(req, res, methods, handler) {
@@ -1825,6 +1822,12 @@ exports.getSailingDays = onRequest({region: REGION}, async (req, res) =>
       days: await sailing.view(db, settings, new Date(), req.query.date)});
   }));
 
+exports.manageWebsite = onRequest({region: REGION}, async (req, res) =>
+  withAdminRequest(req, res, ["POST"], async user => {
+    const result = await website.manage(getDatabase(),req.body,user.uid);
+    json(res,200,{ok:true,schema:1,...result});
+  }));
+
 exports.manageSailing = onRequest({region: REGION}, async (req, res) =>
   withAdminRequest(req, res, ["POST"], async user => {
     const db = getDatabase();
@@ -1844,20 +1847,9 @@ exports.manageSailing = onRequest({region: REGION}, async (req, res) =>
           input.date, data => logger[data.recoveryRequired ? "error" : "info"]("Draw publication settlement", data));
       } else if (input.action === "inputs") {
         result = await authority.reviewInputs(db, input.fingerprint);
-      } else if (["sync", "refresh", "filled", "skipped"].includes(input.action)) {
-        const date = input.date || sailingDay();
-        authority.check(validDate(date), "日期無效。");
-        const voyage = (await sailing.dayRef(db, date).get()).val();
-        const options = {date, action: input.action === "sync" ? null : input.action,
-          expected: input.expected, replaced: input.replaced, closed: Boolean(voyage?.completedAt)};
-        if (input.record) {
-          authority.check(validDate(input.record.date) && typeof input.record.id === "string" &&
-            Array.isArray(input.record.memberIdentity?.cabin4), "缺少抽籤身分資料。");
-          options.record = input.record;
-        }
-        const live = input.action === "sync" && !input.record ?
-          (await db.ref("guildDraw/reserveAuthority/live").get()).val() :
-          (await authority.operate(db, options)).live;
+      } else if (input.action === "sync") {
+        authority.check(Object.keys(input).length === 1,"請更新網站後再操作。");
+        const live = (await db.ref("guildDraw/reserveAuthority/live").get()).val();
         authority.check(live?.version === 1, "私有補位未就緒");
         result = {projection: authority.projection(live)};
       } else result = await sailingAdmin.manage(db, settings, input, user.uid);
@@ -1969,14 +1961,11 @@ exports.updateTomorrowDrawAutomation = onRequest({region: REGION}, async (req, r
 exports.getLineBindings = onRequest({region: REGION}, async (req, res) =>
   withAdminRequest(req, res, ["GET"], async () => {
     const db = getDatabase();
-    const [mainSnapshot, bindingsSnapshot, settingsSnapshot] = await Promise.all([
-      db.ref("guildDraw/main").get(),
+    const [memberRecords, bindingsSnapshot, settingsSnapshot] = await Promise.all([
+      loadGuildMemberRecords(db),
       db.ref("guildDraw/lineBindings").get(),
       db.ref("guildDraw/lineSettings").get(),
     ]);
-    const main = mainSnapshot.val() || {};
-    const master = normalizeMembersMaster(main.members);
-    const memberRecords = hasActivatedMembersMaster(main) ? master : main.guildMembers || [];
     const settings = settingsSnapshot.val() || {};
     const groupId = settings.defaultGroupId;
     const members = buildLineBindingAdminRows({
@@ -1993,7 +1982,7 @@ exports.refreshMemberLineName = onRequest({
   region: REGION,
   secrets: [LINE_CHANNEL_ACCESS_TOKEN],
 }, async (req, res) =>
-  withAdminRequest(req, res, ["POST"], async () => {
+  withAdminRequest(req, res, ["POST"], async user => {
     const memberId = req.body && typeof req.body.memberId === "string" ?
       req.body.memberId.trim() : "";
     if (!/^\d+$/u.test(memberId)) {
@@ -2002,14 +1991,12 @@ exports.refreshMemberLineName = onRequest({
     }
 
     const db = getDatabase();
-    const [mainSnapshot, bindingsSnapshot, settingsSnapshot] = await Promise.all([
-      db.ref("guildDraw/main").get(),
+    const [members, bindingsSnapshot, settingsSnapshot] = await Promise.all([
+      loadGuildMemberRecords(db),
       db.ref("guildDraw/lineBindings").get(),
       db.ref("guildDraw/lineSettings").get(),
     ]);
-    const main = mainSnapshot.val() || {};
-    const members = normalizeMembersMaster(main.members);
-    const member = hasActivatedMembersMaster(main) ? members[memberId] : null;
+    const member = members[memberId];
     if (!member) {
       json(res, 404, {ok: false, error: "會員主檔中找不到這個 Member ID。"});
       return;
@@ -2049,22 +2036,9 @@ exports.refreshMemberLineName = onRequest({
       return;
     }
 
-    const historyUpdates = {};
-    const updatedDrawRecords = updateHistoryLineNameSnapshots(
-      main.history,
-      memberId,
-      lineName,
-      ({recordKey, path}) => {
-        historyUpdates[
-          `guildDraw/main/history/${recordKey}/${path.join("/")}/lineNameSnapshot`
-        ] = lineName;
-      },
-    );
-    await db.ref().update({
-      [`guildDraw/main/members/${memberId}/lineNameHint`]: lineName,
-      ...historyUpdates,
-    });
-    json(res, 200, {ok: true, memberId, lineName, updatedDrawRecords});
+    await website.manage(db, {schema:1, action:"edit", memberId, gameName:member.gameName,
+      lineNameHint:lineName, version:req.body.version, requestId:req.body.requestId}, user.uid);
+    json(res, 200, {ok:true, memberId, lineName, updatedDrawRecords:0});
   }));
 
 exports.removeLineBinding = onRequest({region: REGION}, async (req, res) =>

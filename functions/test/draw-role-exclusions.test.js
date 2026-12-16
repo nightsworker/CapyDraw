@@ -20,6 +20,8 @@ const {
 } = require("../../draw-role-exclusions");
 
 const indexSource = fs.readFileSync(path.resolve(__dirname, "../../index.html"), "utf8");
+const drawSource = fs.readFileSync(require.resolve("../lib/websiteDraw"),"utf8");
+const backend = fs.readFileSync(require.resolve("../lib/website"),"utf8");
 
 function drawState(overrides = {}) {
   return {
@@ -150,11 +152,11 @@ test("normalization and rename do not modify history or pool contents", () => {
 });
 
 test("draw routing applies each role exclusion at the final eligibility step", () => {
-  assert.match(indexSource,
+  assert.match(drawSource,
     /pickOneFromPool\(working, "captainPool", working\.guildMembers,[\s\S]*?getRoleExclusionSet\(working, "captain", \[\], date\)/u);
-  assert.match(indexSource,
+  assert.match(drawSource,
     /pickOneFromPool\(working, "guardianPool", working\.highWarMembers,[\s\S]*?getRoleExclusionSet\(working, "guardian", \[captain\], date\)/u);
-  assert.match(indexSource,
+  assert.match(drawSource,
     /getRoleExclusionSet\([\s\S]*?working, "cabin4", \[captain, guardian, \.\.\.cabin4\], date\)/u);
 });
 
@@ -162,7 +164,7 @@ test("adding an exclusion never removes the member from a role pool", () => {
   const handler = indexSource.match(
     /async function addRoleExcludedMember[\s\S]*?(?=\n    async function removeRoleExcludedMember)/u);
   assert.ok(handler);
-  assert.match(handler[0], /state\[config\.exclusionField\]\.push\(selectedName\)/u);
+  assert.match(handler[0], /saveCloud\("exclusion", .*add:true/u);
   assert.doesNotMatch(handler[0], /state\[config\.poolField\].*filter|\.splice\(/u);
 });
 
@@ -170,12 +172,13 @@ test("removing an exclusion does not reinsert or otherwise mutate a role pool", 
   const handler = indexSource.match(
     /async function removeRoleExcludedMember[\s\S]*?(?=\n    function openDetail)/u);
   assert.ok(handler);
-  assert.match(handler[0], /state\[config\.exclusionField\] = state\[config\.exclusionField\]/u);
+  assert.match(handler[0], /saveCloud\("exclusion", .*add:false/u);
   assert.doesNotMatch(handler[0], /state\[config\.poolField\].*(?:push|filter|splice)/u);
 });
 
 test("pool reset keeps full role pools and leaves exclusion fields untouched", () => {
-  const reset = indexSource.match(/\$\("resetPoolsBtn"\)[\s\S]*?(?=\n      \$\("deleteSelectedHistoryBtn")/u);
+  assert.match(indexSource,/saveCloud\("resetPools"\)/u);
+  const reset = backend.match(/if \(q.action === "resetPools"\)[\s\S]*?return result;/u);
   assert.ok(reset);
   assert.match(reset[0], /captainPool = shuffle\(state\.guildMembers\)/u);
   assert.match(reset[0], /guardianPool = shuffle\(state\.highWarMembers\)/u);
@@ -193,10 +196,10 @@ test("UI exposes three separate authenticated role exclusion controls", () => {
 });
 
 test("special-day fixed roles fail safely instead of bypassing exclusions", () => {
-  assert.match(indexSource, /特別日固定守護目前在守護排除名單中/u);
-  assert.match(indexSource, /設定為不可擔任守護/u);
-  assert.match(indexSource, /特別日固定第四船艙包含永久排除成員/u);
-  assert.match(indexSource, /特別日固定第四船艙包含今天不可擔任的成員/u);
+  assert.match(drawSource, /特別日固定守護目前在守護排除名單中/u);
+  assert.match(drawSource, /設定為不可擔任守護/u);
+  assert.match(drawSource, /特別日固定第四船艙包含永久排除成員/u);
+  assert.match(drawSource, /特別日固定第四船艙包含今天不可擔任的成員/u);
 });
 
 function weekdayState(overrides = {}) {
@@ -328,7 +331,7 @@ test("empty weekday-restricted candidate set fails closed without fallback", () 
     roleWeekdayRestrictions: {r1: rule("100", ["captain"], [1])},
   });
   assert.deepEqual(getRoleEligibleMembers(blocked, "captain", "2026-09-07"), []);
-  assert.match(indexSource, /沒有可擔任船長的成員，請檢查永久排除與週間限制/u);
+  assert.match(drawSource, /沒有可擔任船長的成員，請檢查永久排除與週間限制/u);
 });
 
 test("weekday schema accepts only memberId, supported roles, and canonical weekdays", () => {
@@ -369,7 +372,7 @@ test("weekday UI uses member master and separate role/weekday checkboxes", () =>
   assert.match(indexSource, /class="weekday-block-checkbox requires-member-master"/u);
   assert.match(indexSource, /roleWeekdayRestrictions: normalizeRoleWeekdayRestrictions/u);
   assert.match(indexSource,
-    /src="draw-role-exclusions\.js\?v=weekday-restrictions-v1"/u);
+    /src="functions\/lib\/drawRoles\.js\?v=site1"/u);
 });
 
 test("weekday restriction CRUD never modifies history, pools, or LINE state", () => {
@@ -377,8 +380,8 @@ test("weekday restriction CRUD never modifies history, pools, or LINE state", ()
     /async function saveWeekdayRestriction[\s\S]*?(?=\n    async function addMember)/u);
   assert.ok(handlers);
   assert.doesNotMatch(handlers[0], /state\.(?:history|captainPool|guardianPool|cabin4Pool|lineBindings)\s*=/u);
-  assert.match(handlers[0], /state\.roleWeekdayRestrictions\[ruleId\] = validation\.rule/u);
-  assert.match(handlers[0], /delete state\.roleWeekdayRestrictions\[ruleId\]/u);
+  assert.match(handlers[0], /saveCloud\("weekday", .*rule:validation.rule/u);
+  assert.match(handlers[0], /saveCloud\("deleteWeekday", .*id:ruleId/u);
 });
 
 test("weekday eligibility leaves role pool order and fairness state untouched", () => {

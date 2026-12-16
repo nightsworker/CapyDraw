@@ -16,8 +16,8 @@ async function syncReservePlans(mainRef, now = new Date()) {
 }
 
 async function syncReservePlansIfNeeded(mainRef, now = new Date()) {
-  // Writer contract: every supported mutation of reserve inputs either runs
-  // plans.ensure() before its root write/transaction, or calls the full sync
+  // Writers invalidate the marker when eligibility changes, run plans.ensure()
+  // inside a draw/consume transaction, or call the full sync
   // before publishing a draw. Therefore a current persisted marker proves the
   // dated plans were reconciled; process memory is never part of correctness.
   const markerSnapshot = await mainRef.child(plans.SYNC_MARKER_KEY).get();

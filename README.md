@@ -29,13 +29,13 @@ memberIdentity: {
 }
 ```
 
-畫面與 LINE 發布優先讀 `memberIdentity`；`memberId` 用於身份與 mention lookup，`nameSnapshot` 用於永久呈現當次抽籤時的遊戲 ID。遊戲 ID 改名只影響新抽籤；管理員明確修正 LINE 名稱時，可依 Member ID 更新舊 history 的 `lineNameSnapshot`，但不能改寫 `nameSnapshot`、角色或抽籤人選。
+畫面與 LINE 發布優先讀 `memberIdentity`；`memberId` 用於身份與 mention lookup，`nameSnapshot` 用於永久呈現當次抽籤時的遊戲 ID。改名只影響新抽籤，保留歷史的遊戲 ID 與 LINE 名稱快照。
 
 LINE binding 在新 schema 以 `memberId` 為 source of truth，同一 LINE user 可綁定多個 `memberId`（例如同一玩家的多個角色）。舊 binding 仍以完全相符的 canonical 名稱 fallback，因此部署相容程式碼不要求既有玩家重新綁定；會員停用也不會自動移除 binding。
 
 ### Migration safety
 
-Production 尚未出現 `guildDraw/main/members` 時，網站維持 legacy read/write 相容模式，但會員 master CRUD 與新高戰設定會停用，避免瀏覽器隱式建立或猜測 identity。migration 必須先做唯讀 dry-run；任一未對應或多義的現役會員、LINE binding、high-war、pool 或 exclusion 都會使 proposal fail closed，程式不會 fuzzy match、依 index 配對或局部寫入。
+Production 尚未出現 `guildDraw/main/members` 時，網站維持 legacy read-only 相容模式，但會員 master CRUD 與新高戰設定會停用，避免瀏覽器隱式建立或猜測 identity。migration 必須先做唯讀 dry-run；任一未對應或多義的現役會員、LINE binding、high-war、pool 或 exclusion 都會使 proposal fail closed，程式不會 fuzzy match、依 index 配對或局部寫入。
 
 舊 history 不再是 Member Master／LINE binding migration 的門檻，也不列入 migration patch。無法證明身份的舊 captain、guardian、cabin4、consumed 與 pool snapshot 永久保留原本文字，不猜測、不補 `memberIdentity`、不改寫；只有 migration 後產生的新 history 才保存 Member ID snapshot。identity-sensitive overwrite 若無法解析舊 consumed reference，仍會明確停止。
 
@@ -69,7 +69,7 @@ Functions v2 部署在 `asia-southeast1`（新加坡），與目前 Realtime Dat
 - `sendDrawToLine`：驗證 Firebase ID Token 及 `ADMIN_UID`，依 `recordId` 從 RTDB 重讀抽籤紀錄，再用 LINE `textV2` 發送真正 mention。
 - `backfillDrawLinePublished`：供 `ADMIN_UID` 管理者為 migration 前已確實發布到 LINE 的單筆舊抽籤補登 publication metadata；不會重新發送 LINE。
 - `getLineBindings`：供管理者讀取遮罩後的綁定狀態。
-- `refreshMemberLineName`：供管理者依 Member ID 的正式群組 binding 重新讀取 LINE Profile 名稱，原子更新會員主檔的 `lineNameHint`，以及既有抽籤中可確認為同一 Member ID 的 `lineNameSnapshot`。
+- `refreshMemberLineName`：依 Member ID 的正式 binding 重新取得 LINE Profile，透過網站版本檢查更新會員名稱，不再按陣列索引重寫歷史。
 - `removeLineBinding`：供管理者解除指定綁定；前端不會直接寫入 `lineBindings`。
 - `getLineGroups`：供 `ADMIN_UID` 管理者讀取 Bot 已知群組，只回傳 opaque group key 與遮罩後的 groupId。
 - `setDefaultLineGroup`：供 `ADMIN_UID` 管理者從網站明確更換正式 LINE 群組，並安全嘗試搬移可在新群驗證的既有 binding。
@@ -101,7 +101,7 @@ npm --prefix functions run lint
 1. Firebase Console → Authentication → Sign-in method。
 2. 啟用 **Google** provider。
 3. Authentication → Settings → Authorized domains，加入實際網站網域，例如 `your-name.github.io`。
-4. 用網站上方的「使用 Google 登入 LINE 管理」登入一次。
+4. 用網站上方的「使用 Google 登入管理」登入一次。
 5. 到 Authentication → Users 複製該帳號的 UID，作為 `ADMIN_UID`。只有清單內的 UID 能發 LINE、查看或移除綁定。
 
 原有 `AUTH_PASSWORD` 只保留為舊 UI 操作鎖；LINE 後端不信任它。
@@ -136,20 +136,7 @@ ADMIN_UID=UID_A,UID_B
 
 ## 部署
 
-先部署 Functions 與保護 LINE 私有節點的 RTDB rules：
-
-```bash
-firebase deploy --only functions
-firebase deploy --only database
-```
-
-也可一起部署：
-
-```bash
-firebase deploy --only functions,database
-```
-
-`database.rules.json` 為了相容既有網站，保留 `guildDraw/main` 的公開讀寫行為；`lineBindings`、`lineSettings`、`lineObservedMembers`、`lineGroups` 與 `linePersonality` 對 browser SDK 完全拒絕，只有 Admin SDK 可存取。部署 rules 前仍建議先在 Firebase Console 的 Rules Playground 檢查。
+**禁止將新版 Rules 與舊網站一起切換。** 先閱讀 [網站寫入隔離、驗收及回復](WEBSITE_ISOLATION.md)。依序準備授權 API、網站、驗收及管理員名單，最後才能另行核准收緊 Rules。新版 `guildDraw/main` 公開唯讀，無瀏覽器寫入權。
 
 Functions 部署後可確認：
 
@@ -371,7 +358,7 @@ Command 的原始結構化結果不變，再以 80% 機率加入簡短 opening�
 
 `scheduleDispatcher` 是唯一的 Firebase Functions v2 `onSchedule` dispatcher，每分鐘以 `Asia/Taipei` 執行一次。它不綁定 LINE Channel Access Token，也不呼叫 LINE Push API；occurrence 到期時只在正式 `lineSettings/defaultGroupId` 對應的 private queue 建立 pending announcement。群組下一個具有 reply token 的 message event 會 claim 最舊的 pending，與該事件本身的 command／AI／人格回覆合併成單一 LINE Reply request。自動流程不會因等待過久改用 Push，因此不消耗主動訊息額度，實際送達時間可能晚於設定時間。
 
-每分鐘補位維護先只讀 `guildDraw/main/reserveSyncMarker`。標記包含 Asia/Taipei 的今日、明日、補位池版本及同步格式版本；標記符合時不會對 `guildDraw/main` 執行 transaction。跨日、舊資料缺少標記或版本升級時才回退到原本的整樹 transaction。所有正式前端 root 寫入都必須在 `set()` 前執行 `ReservePlans.ensure()`，補位 transaction 也必須先 ensure；手動 LINE 發送及 pending draw 渲染則保留強制完整同步。未來若修改 planner 語意，需同步提高 `SYNC_MARKER_VERSION`，不得以 process memory 取代持久化標記。
+每分鐘補位維護先只讀 `guildDraw/main/reserveSyncMarker`。標記包含 Asia/Taipei 的今日、明日、補位池版本及同步格式版本；標記符合時不會對 `guildDraw/main` 執行 transaction。跨日、舊資料缺少標記或版本升級時才回退到原本的整樹 transaction。會員資格或第四船艙限制變動時，網站 API 會清除同步標記，讓既有排程再核對一次。手動發送與 pending draw 仍會核對規劃。
 
 明日抽籤設定在 `guildDraw/lineSchedules/tomorrowDraw`。每天設定時間只找隔天日期；沒有紀錄時將 occurrence 設為 `waiting-for-draw` 並以 `nextCheckAt` 每 5 分鐘重查，23:59 最後檢查仍不存在才標為 `expired-no-draw`，隔天使用全新的 runKey。同日期多筆仍 fail closed 為 `ambiguous-draw-records`。找到單筆 unpublished draw 後建立 canonical draw pending，並以 `📅 明日抽籤（M/D 星期X）` 明確標示結果日期與星期，再標成 `queued-for-reply`；已成功建立的 pending 不受 23:59 限制，可跨午夜等待。Reply 前會再次讀取 history：若管理員已手動 Push 或 backfill，pending 會取消而不重送。只有 LINE Reply 成功後才寫入有效 `lineSentAt`、增加 `lineSendCount`、設 `lastLineSendStatus = sent` 與 `lastLineSendMode = reply`，使既有 `isDrawPublishedToLine()` 成立；Reply 失敗則釋放 claim，抽籤仍保持 unpublished。
 
@@ -394,7 +381,7 @@ Admin endpoints：`getLineSchedules`、`createLineSchedule`、`updateLineSchedul
 ## 發送與真正 @mention 測試
 
 1. 至少讓本次船長、守護天使及船艙 4 的玩家都完成綁定，而且綁定與推送使用同一 LINE 群組。
-2. 網站輸入原本管理密碼解鎖，並使用列在 `ADMIN_UID` 的 Google 帳號登入。
+2. 使用列在 `ADMIN_UID` 的 Google 帳號登入；舊密碼不能取得操作權。
 3. 照原流程抽籤，或從歷史紀錄按「查看」。
 4. 按「發送到 LINE」。前端只傳 `recordId`；後端會重讀真正的 history record。
 5. 在 LINE 中點擊被標記的名字，應出現該群組成員的 profile，這才是 `textV2` substitution mention，不是普通 `@名字`。
@@ -409,8 +396,8 @@ LINE 的真正 mention 要求官方帳號、接收者與所有被 mention 的使
 
 ### 上線與回退
 
-1. 另行批准後先備份，核對實際 Rules。保持 lineSettings/privateReserve 和 lineSettings/sailing/enabled 關閉，先更新 getReserveMode、getLineBindings、getSailingDays、manageSailing、lineWebhook、sendDrawToLine、scheduleDispatcher，確認流量和啟動後才更新網站。getReserveMode 僅回傳模式布林值；異動仍需既有 Google 管理員權限，LINE 補位沿用 Bot 管理權限。
-2. 停止舊版寫入及所有抽籤、補位、發布作業，避開跨日，排清在途請求。不是只重整網站：切換窗口需另外批准暫停 main 客戶端寫入；Admin SDK 不受 Rules 約束也要停寫。公開 writer 仍可破壞公開會員、抽籤和 history；永久停用舊 writer 需另案將新網站寫入移到受控 API 或收緊客戶端授權，不能直接禁止 main 後照用現有網站。
+1. 先完成 [網站寫入隔離](WEBSITE_ISOLATION.md)，另行批准備份及部署，兩個開關維持 OFF。確認新版網站與後端相容、Rules 已拒絕所有客戶端直接寫入，再開始私有補位準備。
+2. 停止所有抽籤、補位、發布與相關 Admin SDK 寫入，避開跨日、排清在途請求後再核對。
 3. Google 管理員在今日補位 → 補位遷移／資格差異預覽。manageSailing 的 migrate 不帶 fingerprint 僅預覽，核對當日、明日、會員、已發名單、池與使用次數、busy、補上／跳過和備份，再雙確認。重讀比對指紋後只允許首次建立，已有資料不覆寫；非跨節點原子快照，期間不能有其他 writer。逐項比對 archive/legacy、archive/records、live 的池、已用池、名單、近期確認及 frozen，確認 version=1、來源未變才由專案管理員切 privateReserve=true；不重寫 history。若有差異停止切換，既有快照不得盲目重建。
 4. 私有模式：網站確認和 LINE 呼叫以 live 父交易和 reserveCalls/日期 子鎖協調。會員、會長、排除與週間設定變更需另按資格差異預覽，核對後才採納。使用原 reservePlans。發布準備時先凍結順位，失敗也不自行重抽。舊頁仍可顯示或寫入錯誤的公開副本，不能當成成功；以新版管理頁和私有資料為準。網站抽籤寫公開 history 與私有規劃非同一交易，錯誤時需比對日期、record ID 和角色再發布。
 5. 核對會長／設定副會長：輸入實際副會長 Member ID（逗號分隔，1–19 位），確認角色、啟用、正式群綁定及重複警告。設定 lineSettings/sailing/startDate 為下一個未公告日期，驗收私有模式後才於前一日公告前開 enabled。明日抽籤排程需另設 16:00。若需已公布的明日航次，核對私有凍結名單後可設 sailing/seed={date,recordId,index}，每五分鐘僅檢查對應單筆，成功後移除。

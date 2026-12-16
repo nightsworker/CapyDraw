@@ -144,7 +144,7 @@ test("duplicate or mismatched embedded memberId is rejected by master normalizat
     1443678: {memberId: "849633", gameName: "錯誤角色", active: true},
   });
   assert.deepEqual(normalized, {});
-  assert.match(indexSource, /state\.members\[validation\.memberId\].*Member ID 已存在/u);
+  assert.match(fs.readFileSync(require.resolve("../lib/website"),"utf8"), /!main.members\[member.memberId\].*Member ID 已存在/u);
 });
 
 test("invalid non-numeric Member ID is rejected", () => {
@@ -415,7 +415,7 @@ test("ambiguous and unmapped migration values are never guessed", () => {
 });
 
 test("soft delete strategy never rewrites history or LINE binding records", () => {
-  assert.match(indexSource, /state\.members\[memberId\] = \{\.\.\.state\.members\[memberId\], active\}/u);
+  assert.match(indexSource, /saveCloud\("active", .*memberId,active/u);
   const handler = indexSource.match(/async function setMemberActive[\s\S]*?(?=\n    function openDetail)/u);
   assert.ok(handler);
   assert.doesNotMatch(handler[0], /lineBindings|state\.history\s*=/u);
@@ -426,24 +426,24 @@ test("frontend exposes stable CRUD for both game ID and LINE name", () => {
   for (const id of ["newMemberId", "newMemberGameName", "newMemberLineName", "addMemberBtn", "membersTableWrap",
     "highWarMemberChoices", "presidentMemberId"]) assert.match(indexSource, new RegExp(`id="${id}"`, "u"));
   assert.match(indexSource, /async function editMemberDetails/u);
-  assert.match(indexSource, /gameName: validation\.gameName, lineNameHint/u);
+  assert.match(indexSource, /gameName:\s*validation\.gameName, lineNameHint/u);
 });
 
 test("member master can refresh a LINE name through the authenticated backend", () => {
   assert.match(indexSource, /data-refresh-member-line-name=/u);
   assert.match(indexSource, /async function refreshMemberLineName/u);
   assert.match(indexSource,
-    /callLineAdminFunction\("refreshMemberLineName", \{body: \{memberId\}\}\)/u);
+    /callLineAdminFunction\("refreshMemberLineName",\s*\{body:\{memberId,version:/u);
   assert.match(indexSource,
     /data-refresh-member-line-name[^>]+requires-line-admin|requires-line-admin[^>]+data-refresh-member-line-name/u);
   const endpoint = functionsIndexSource.match(
     /exports\.refreshMemberLineName[\s\S]*?(?=\nexports\.removeLineBinding)/u);
   assert.ok(endpoint);
   assert.match(endpoint[0], /secrets: \[LINE_CHANNEL_ACCESS_TOKEN\]/u);
-  assert.match(endpoint[0], /db\.ref\(\)\.update\(\{/u);
-  assert.match(endpoint[0], /guildDraw\/main\/members\/\$\{memberId\}\/lineNameHint/u);
-  assert.match(endpoint[0], /updateHistoryLineNameSnapshots/u);
-  assert.match(endpoint[0], /updatedDrawRecords/u);
+  assert.match(endpoint[0], /withAdminRequest/u);
+  assert.match(endpoint[0], /website.manage\(db, .*action:"edit", memberId/u);
+  assert.doesNotMatch(endpoint[0], /updateHistoryLineNameSnapshots|main.history/u);
+  assert.match(endpoint[0], /updatedDrawRecords:0/u);
   assert.doesNotMatch(endpoint[0], /\.transaction\(/u);
 });
 

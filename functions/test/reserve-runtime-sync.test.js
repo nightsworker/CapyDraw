@@ -230,14 +230,16 @@ test("legacy data without a marker safely falls back to the full transaction", a
   assert.equal(plans.isSyncMarkerCurrent(ref.current.reserveSyncMarker, DAY_ONE), true);
 });
 
-test("frontend root update runs ensure and preserves independent reserve coordination", () => {
+test("server runs ensure; frontend cannot overwrite independent reserve coordination", () => {
   const html = fs.readFileSync(path.join(__dirname, "..", "..", "index.html"), "utf8");
   const saveCloud = html.match(/async function saveCloud\b[\s\S]*?\n    \}/u);
   assert.ok(saveCloud);
   assert.match(html, /reserveSyncMarker:\s*null/u);
-  assert.ok(saveCloud[0].indexOf("ReservePlans.ensure(normalized") <
-    saveCloud[0].indexOf("dbRef.update(changes)"));
-  assert.match(saveCloud[0], /reserveCalls: _calls, \.\.\.changes/u);
+  assert.match(saveCloud[0], /callLineAdminFunction\("manageWebsite"/u);
+  assert.doesNotMatch(html,/dbRef\.(set|update|transaction|remove|push)\(/u);
+  const server = fs.readFileSync(require.resolve("../lib/website"),"utf8");
+  assert.match(server,/plans.ensure\(main,/u);
+  assert.match(server,/authority.plan\(live,/u);
 });
 
 test("full synchronization keeps the original cold-cache transaction behavior", async () => {

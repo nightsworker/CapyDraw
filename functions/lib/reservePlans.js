@@ -112,8 +112,9 @@
   function snapshot(state, date, queue, original = queue) {
     const record = recordFor(state, date);
     if (!record) return;
-    record.reserves = original.map(ref => memberName(state, ref));
     record.reserveRemaining = queue.map(ref => memberName(state, ref));
+    if (isPublished(state,date)) return;
+    record.reserves = original.map(ref => memberName(state, ref));
     if (identityMode(state) && record.memberIdentity) {
       record.memberIdentity.reserves = original.map(ref => identity.createHistoryMemberSnapshot(state.members[ref]));
     }
@@ -228,7 +229,11 @@
       state.tomorrowReserveDate = tomorrow;
       reconcileTomorrow(state, tomorrow, pick, {fresh: true});
     } else {
+      // A later roster change cannot silently skip a published position.
       const allowed = new Set(allowedMembers(state));
+      if (isPublished(state,today)) {
+        for (const ref of storedOriginal(state,"reserveOriginalQueue","reserveQueue")) allowed.add(ref);
+      }
       state.reserveQueue = references(state, state.reserveQueue || []).filter(ref => allowed.has(ref)).slice(0, 5);
       state.reserveOriginalQueue = storedOriginal(state, "reserveOriginalQueue", "reserveQueue")
         .filter(ref => allowed.has(ref));

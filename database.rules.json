@@ -5,7 +5,7 @@
     "guildDraw": {
       "main": {
         ".read": true,
-        ".write": true
+        ".write": false
       },
       "lineBindings": {
         ".read": false,

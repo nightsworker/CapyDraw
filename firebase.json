@@ -5,6 +5,8 @@
       "codebase": "default",
       "ignore": [
         "node_modules",
+        "scripts/**",
+        "test/**",
         ".git",
         "firebase-debug.log",
         "firebase-debug.*.log",
