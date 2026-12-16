@@ -226,6 +226,11 @@ function applyAtomic(root,q,now,{rankedFill=false}={}) {
   if (q.action === "reserve") {
     check(digest(queueFor(live,q.date)) === digest(q.queue), conflict);
     const refresh = q.operation === "refresh";
+    if (!refresh && root.lineSettings?.sailing?.enabled && q.date>=root.lineSettings.sailing.startDate) {
+      const voyage=root.sailingDays?.[q.date];
+      check(voyage?.t0 && !voyage.completedAt && now>=voyage.t0+9*3600000 &&
+        now<require("./sailing").closeAt(voyage),"不在補位時段或已結航。");
+    }
     if (refresh && old) assertMutable(root,old);
     if (refresh) check([today,tomorrow].includes(q.date), "只能刷新今日及明日。");
     const options = {date:q.date,action:q.operation,expected:q.expected,replaced:q.replaced,

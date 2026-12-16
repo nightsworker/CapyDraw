@@ -93,6 +93,7 @@ async function main() {
     assert.equal(records[0].id,original.records[tomorrow].id);
     assert.deepEqual(records[0].memberIdentity.reserves.map(m => m.memberId),original.tomorrowReserveOriginalQueue);
     await assert.rejects(send(q("deleteHistory",1,{ids:[records[1].id]})));
+    await root.child("sailingDays/"+date).update({t0:+now-34200000,openAt:+now-1800000});
     const skip = q("reserve",1,{date,operation:"skipped",expected:original.reserveQueue[0],queue:original.reserveQueue,replaced:""});
     const busy = getDatabase(other).ref("guildDraw/reserveAuthority/live/reserveCalls/"+date+"/busy");
     await busy.transaction(()=>"LINE");
@@ -104,7 +105,7 @@ async function main() {
     assert.equal(after.reserveUses.length,1);
     assert.deepEqual((await root.child("main/history/1/reserveUses").get()).val(),after.reserveUses);
     assert.deepEqual(after.frozen,original.frozen);
-    await root.child("sailingDays/"+date).update({t0:+now-36000000,openAt:+now-3600000});
+    // Keep the same active one-hour window for the race.
     const runtime=require("../lib/sailingRuntime");
     const settings=(await root.child("lineSettings").get()).val();
     const line=()=>runtime.command(getDatabase(other),settings,

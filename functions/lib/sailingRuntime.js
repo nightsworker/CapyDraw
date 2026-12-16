@@ -2,6 +2,7 @@
 
 const {day, nextDay} = require("./reservePlans");
 const {decideLineSyncAccess} = require("./line-sync");
+const targets=require("./reserveTargets");
 const {normalizeMemberId} = require("./memberIdentity");
 const {advance, at, due, enabled, fromDraw, hm, remaining, setTime, settle, unavailable} = require("./sailing");
 const {bindingMap, render} = require("./sailingMessages");
@@ -25,7 +26,7 @@ function nextDue(s) {
   if (s.issue || s.flight || s.repair) return closeAt(s);
   const queued = s.queued?.kind;
   if (s.t0) {
-    if (s.status.startsWith("REPLACEMENT_")) return closeAt(s);
+    if (s.status.startsWith("REPLACEMENT_")) return queued==="opening" || s.openingSentAt ? closeAt(s) : s.openAt;
     return queued === "cabin" || s.cabinSentAt ? s.openAt : s.remindAt;
   }
   const end = at(nextDay(s.date), "00:00");
@@ -139,6 +140,20 @@ function active(s, settings) {
   return s && enabled(s.date, settings.sailing) && s.group === pendingGroupKey(settings.defaultGroupId);
 }
 
+// Only touch the IDs recorded for this voyage. A claimed or uncertain item is never revoked here.
+async function cancelNotices(db,settings,s,now) {
+  const ids=new Set([s.queued?.id,s.retry?.pendingId,...Object.keys(s.noticeIds||{})]);
+  for(const id of ids) {
+    if(!id || id===s.flight?.pendingId) continue;
+    await pendingGroupRef(db,settings.defaultGroupId).child("items/"+id).transaction(item=>{
+      if(!item) return null;
+      if(item.type==="sailing" && item.occurrenceDate===s.date && item.status==="pending" &&
+          !item.claim && !item.sentAt && !item.awaitingSettlement)
+        return {...item,status:"cancelled",cancelledAt:now.toISOString()};
+    });
+  }
+}
+
 async function queue(db, settings, s, now) {
   if (!active(s, settings)) return;
   const job = due(s, now);
@@ -150,12 +165,15 @@ async function queue(db, settings, s, now) {
   });
   await enqueuePendingAnnouncement(pendingGroupRef(db, settings.defaultGroupId),
     {...item, revision: s.revision, kind: job.kind});
-  await change(dayRef(db, s.date), current => {
+  const {state}=await change(dayRef(db, s.date), current => {
     if (due(current, now)?.id === job.id) {
       current.queued = {...job, queuedAt: +now};
+      current.noticeIds={...current.noticeIds,[job.id]:true};
       current.updatedAt = +now;
     }
   });
+  // An admin can close while the pending item is being inserted.
+  if(state?.completedAt) await cancelNotices(db,settings,{...state,queued:job},now);
   return job.id;
 }
 
@@ -179,6 +197,7 @@ async function tick(db, settings, now) {
     if (!active(s, settings)) return;
     const next = {...s};
     advance(next, now);
+    if(next.completedAt) await cancelNotices(db,settings,s,now);
     if (next.status !== s.status || next.effective !== s.effective) {
       ({state: s} = await change(ref, current => {
         advance(current, now);
@@ -217,7 +236,8 @@ function listText(s,row,now) {
   const ready = openForSkip(s,now) && !uncertain(s) && !row?.busy;
   return ["補位名單 ｜ "+s.date,...lines,"開放時間（台灣）："+(s.openAt ? day(s.openAt)+" "+hm(s.openAt) : "未定"),
     closed ? "已結航" : uncertain(s) || row?.busy ? "異常待核對" : ready ? "已開放" : "尚未開放",
-    "剩餘可呼叫："+(ready ? pending.length : 0)+" 人","下一位："+(ready && pending[0] || "暫無")].join("\n");
+    "剩餘可呼叫："+(ready ? pending.length : 0)+" 人","下一位："+(ready && pending[0] || "暫無"),
+    "截止："+(s.t0 ? day(closeAt(s))+" "+hm(closeAt(s)) : "未定"),targets.help].join("\n");
 }
 
 async function reserveTools(db,settings,parsed,now,key,event) {
@@ -225,11 +245,10 @@ async function reserveTools(db,settings,parsed,now,key,event) {
   const fill = parsed.command==="fill";
   const action = fill ? "filled" : "skipped";
   const verb = fill ? "!補上" : "!跳過";
-  const usage = "用法："+verb+" 玩家名稱 或 "+verb+" 2 [YYYY-MM-DD]（原始第 2 位，不是人數）";
-  if (!listing && !parsed.args) return reply(usage);
   if (!settings.privateReserve) return reply("尚未啟用私有補位。");
-  const match = /(?:^|\s+)(\d{4}-\d\d-\d\d)$/u.exec(parsed.args);
-  const date = listing ? parsed.args : match?.[1];
+  const query=listing ? {date:parsed.args} : targets.parse(parsed.args);
+  if(query.error) return reply(query.error);
+  const {date}=query;
   if (date && !validDate(date)) return reply("請輸入有效日期 YYYY-MM-DD。");
   const today = day(now);
   const dates = date ? [date] : [today,nextDay(today,-1),...(listing ? [nextDay(today)] : [])];
@@ -245,13 +264,8 @@ async function reserveTools(db,settings,parsed,now,key,event) {
   if (!eligible.length) return reply("尚未開放補位、已結航或無已發布航次。");
   if (eligible.length>1) return reply("請指定航次日期，例如 "+verb+" 2 "+today);
   const s = eligible[0];
-  const query = parsed.args.slice(0,match?.index ?? parsed.args.length).trim();
-  const roster = s.reserves || [];
-  const ids = /^\d+$/u.test(query) ? roster.slice(Number(query)-1,Number(query)) :
-    roster.filter(id=>s.names["m"+id]===query);
-  if (ids.length!==1) return reply(ids.length ? "名稱重複，請指定原始順位。" : usage);
-  const expected = ids[0];
-  let message;
+  const roster=s.reserves || [];
+  let message, ids;
   const tx = await db.ref("guildDraw").transaction(root=>{
     message = null;
     if (root===null) return null;
@@ -273,17 +287,23 @@ async function reserveTools(db,settings,parsed,now,key,event) {
       message = busy;
       return;
     }
-    const done = live.reserveCalls?.[s.date]?.confirmed?.["m"+expected] || voyage.used?.["m"+expected];
-    if (done) {
-      message = done==="filled" ? "已補上，不可重複處理。" : "已跳過，不重複處理。";
+    const done=id=>live.reserveCalls?.[s.date]?.confirmed?.["m"+id] || voyage.used?.["m"+id];
+    const selection=targets.select(voyage,query,query.count ? roster.filter(id=>!done(id)) : roster);
+    if(selection.error){message=selection.error;return;}
+    ids=selection.ids;
+    const previous=ids.map(done).find(Boolean);
+    if(previous){
+      message=previous==="filled" ? "已補上，不可重複處理。" : "已跳過，不重複處理。";
       return;
     }
     try {
       const site = require("./website");
-      site.applyAtomic(root,{action:"reserve",operation:action,date:s.date,expected,replaced:"",
-        queue:site.queueFor(live,s.date)},now,{rankedFill:fill});
+      for(const expected of ids){
+        site.applyAtomic(root,{action:"reserve",operation:action,date:s.date,expected,replaced:"",
+          queue:site.queueFor(live,s.date)},now,{rankedFill:fill});
+        voyage.used = {...voyage.used,["m"+expected]:action};
+      }
       voyage.events = {...voyage.events,[key]:+now};
-      voyage.used = {...voyage.used,["m"+expected]:action};
       advance(voyage,now);
       voyage.nextDueAt=nextDue(voyage);
       voyage.updatedAt=+now;
@@ -294,7 +314,8 @@ async function reserveTools(db,settings,parsed,now,key,event) {
     }
   });
   if (!tx.committed) return message ? reply(message) : {};
-  return reply(s.date+(fill ? " 已補上" : " 已跳過")+"原始第 "+(roster.indexOf(expected)+1)+" 位："+s.names["m"+expected]);
+  return reply(s.date+(fill ? " 已補上" : " 已跳過")+ids.map(id=>
+    "原始第 "+(roster.indexOf(id)+1)+" 位："+s.names["m"+id]).join("、"));
 }
 
 async function command(db, settings, event, parsed, now = new Date()) {
@@ -309,10 +330,10 @@ async function command(db, settings, event, parsed, now = new Date()) {
       return reply("⚠️ 此指令僅限管理員使用。");
     }
     if (parsed.command !== "reserve") return reserveTools(db,settings,parsed,now,key,event);
-    const match = /^([1-5])(?:\s+(\S+))?$/u.exec(parsed.args);
-    if (!match) return reply("⚠️ 請輸入有效的補位人數，例如「!補位 2」。");
-    if (match[2] && !validDate(match[2])) return reply("⚠️ 請輸入有效日期 YYYY-MM-DD。");
-    return reserve(db, settings, now, key, Number(match[1]), match[2]);
+    const query=targets.parse(parsed.args);
+    if(query.error) return reply(query.error);
+    if(event.deliveryContext?.isRedelivery) return {};
+    return reserve(db,settings,now,key,query,query.date);
   }
   const days = await nearby(db, settings, now, 1);
   const target = days.at(-1);
@@ -336,7 +357,7 @@ async function command(db, settings, event, parsed, now = new Date()) {
 }
 
 // Only the private mode coordinates calls and confirmations across clients.
-async function reserve(db, settings, now, key, count, selected) {
+async function reserve(db, settings, now, key, query, selected) {
   const nearbyDays = await nearby(db, settings, now, -1);
   const days = nearbyDays.filter(s => (!selected || s.date === selected) && !s.completedAt &&
     (!s.openAt || now < closeAt(s)));
@@ -354,7 +375,9 @@ async function reserve(db, settings, now, key, count, selected) {
   }
   if (eligible.length && !open.length) return reply("⚠️ 補位成員均已用盡，剩餘缺額請由管理員自行指派。");
   if (open.length > 1) return reply("⚠️ 目前有兩個航次尚可補位，請指定補位日期。\n無法確定目標，例：!補位 " +
-    count + " " + open[0].date);
+    "+2 " + open[0].date);
+  if(!days.length && nearbyDays.some(s=>s.completedAt || s.t0 && now>=closeAt(s)))
+    return reply("⚠️ 補位已截止，航次已結航。");
   if (!days.length) return reply("⚠️ 無法確定補位航次日期，請管理員核對。");
   if (!open.length) {
     const waiting = days.find(s => s.t0 && now < s.openAt);
@@ -403,13 +426,13 @@ async function reserve(db, settings, now, key, count, selected) {
       const available = remaining(s);
       advance(s, now);
       if (!available.length) return reply("⚠️ 補位成員均已用盡，剩餘缺額請由管理員自行指派。");
-      if (available.length < count) return reply("⚠️ 今日僅剩 " + available.length + " 位補位成員，請重新輸入補位人數。");
-      const ids = available.slice(0, count);
+      const {ids,error}=targets.select(s,query,available);
+      if(error) return reply(error);
       s.flight = {key, kind: "reserve", ids, startedAt: +now, revision: s.revision,
         privateReserve: Boolean(settings.privateReserve)};
       s.events = {...s.events, [key]: +now};
       s.updatedAt = +now;
-      return {...render(s, "reserve", now, users, [], ids, available.length - count), date, key};
+      return {...render(s, "reserve", now, users, [], ids, available.length - ids.length), date, key};
     });
     return value || reply(busy);
   } finally {
@@ -447,16 +470,18 @@ async function prepare(db, settings, item, key, now) {
     const job = due(s, now);
     return job && job.id === item.id && job.kind === item.kind && job.time === Date.parse(item.scheduledFor);
   };
+  if(item.kind==="opening" && (snapshot?.flight || snapshot?.retry || snapshot?.issue) &&
+      !snapshot.completedAt && now<closeAt(snapshot)) return {release:true};
   if (!valid(snapshot)) return null;
   const users = bindingMap(await read(db.ref("guildDraw/lineBindings")), settings.defaultGroupId);
   const officers = [];
   const names = {};
-  if (["departure", "escalation"].includes(item.kind)) {
+  if (["departure", "escalation","opening"].includes(item.kind)) {
     const chief = normalizeMemberId(await read(db.ref("guildDraw/main/presidentMemberId")));
     const deputies = settings.sailing.deputies;
     if (!chief || (item.kind === "departure" && (!Array.isArray(deputies) || !deputies.length ||
         deputies.some(id => !normalizeMemberId(id))))) return {release: true};
-    officers.push(...new Set([chief, ...(item.kind === "departure" ? deputies.map(String) : [])]));
+    officers.push(...new Set([chief, ...(item.kind !== "escalation" ? (deputies||[]).map(String) : [])]));
     if (officers.length > 20 || (item.kind === "departure" && officers.length < 2)) return {release: true};
     await Promise.all(officers.map(async id => {
       names["m" + id] = await read(db.ref("guildDraw/main/members/" + id + "/gameName")) ||
@@ -464,12 +489,28 @@ async function prepare(db, settings, item, key, now) {
     }));
   }
   const {value} = await change(ref, s => {
+    if(item.kind==="opening" && (s.flight || s.retry || s.repair || s.issue) &&
+        !s.completedAt && now<closeAt(s)) return {release:true};
     if (!valid(s)) return;
     advance(s, now);
     s.flight = {key, kind: item.kind, startedAt: +now, pendingId: item.id, revision: s.revision};
     s.updatedAt = +now;
-    return {...item, date, key, ...render({...s, names: {...s.names, ...names}}, item.kind, now, users, officers)};
+    if(item.kind==="opening") return {snapshot:s};
+    return {...item,date,key,...render({...s,names:{...s.names,...names}},item.kind,now,users,officers)};
   });
+  // Read the private projection AFTER acquiring the flight: concurrent website
+  // transactions must now retry and cannot change confirmations under us.
+  if(value?.snapshot){
+    try {
+      const calls=await authority.inspect(db,settings,date);
+      const s=value.snapshot;
+      return {...item,date,key,...render({...s,names:{...s.names,...names},
+        used:{...s.used,...calls?.confirmed},called:{...s.called,...calls?.called}},item.kind,now,users,officers)};
+    } catch(error) {
+      await finish(db,{date,key},"failed",now);
+      throw error;
+    }
+  }
   return value;
 }
 
@@ -513,12 +554,14 @@ async function view(db, settings, now = new Date(), date) {
       await read(pendingGroupRef(db, settings.defaultGroupId).child("items/" + s.flight.pendingId)) : null;
     const missing = Object.keys(s.called || {}).some(key => !row?.called?.[key]);
     const warning = s.flight ? "發送中或待核對：" + s.flight.kind + " " +
-      new Date(s.flight.startedAt).toLocaleString("zh-TW", {timeZone: "Asia/Taipei"}) :
+      new Date(s.flight.startedAt).toLocaleString("zh-TW", {timeZone: "Asia/Taipei",hourCycle:"h23"}) :
       row?.busy ? "補位鎖尚未解除，請核對通知與結算" :
       missing ? "網站缺少已呼叫紀錄，請核對補位資料" : "";
     return {
       date: s.date, captain: s.captain, effective: s.effective, takeoverAt: s.takeoverAt,
       departAt: s.departAt, t0: s.t0, remindAt: s.remindAt, cabinSentAt: s.cabinSentAt,
+      closeAt:closeAt(s),openingSentAt:s.openingSentAt,now:+now,
+      lockedUntil:item?.claim?.leaseUntil || 0,
       openAt: s.openAt, called: Object.keys(s.called || {}).map(k => k.slice(1)),
       reserves: s.reserves || [], status: s.status,
       confirmed: row?.confirmed || {}, t0Source: s.t0Source, completedAt: s.completedAt,
@@ -532,4 +575,4 @@ async function view(db, settings, now = new Date(), date) {
   }));
 }
 
-module.exports = {command, finish, prepare, publish, recoverPublication, tick, view, change, dayRef, nextDue};
+module.exports = {cancelNotices, command, finish, prepare, publish, recoverPublication, tick, view, change, dayRef, nextDue};

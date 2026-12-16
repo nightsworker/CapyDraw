@@ -102,6 +102,7 @@ async function tick(db,now,log) {
 function targetTime(now,value,s) {
   if(typeof value==="number") return +now+value*60000;
   if(value==="next") return at(nextDay(day(now)),"00:00");
+  if(value==="10h") return s?.t0 && s.t0+36000000;
   if(value==="8h" || value==="9h") return value==="8h" ? s?.remindAt : s?.openAt;
   const [date,time]=value.includes("T") ? value.split("T") : [day(now),value];
   return at(date,time);
@@ -157,10 +158,9 @@ function simulator(db,start) {
     if(time) await move(at(date,time));
     if(["F","G","H","I","J"].includes(scenario)) {
       await message("原船長","!發船時間 10:30");
-      await move(at(date,scenario==="I"?"15:30":"10:30"));
+      await move(at(date,"10:30"));
       await message("一般會員","早安",scenario==="J"?"timeout":"success");
-      if(scenario!=="J") await move(at(date,{F:"18:30",I:"15:31"}[scenario]||"19:30"));
-      if(scenario==="I") await move(at(nextDay(date),"00:30"));
+      if(scenario!=="J") await move(at(date,scenario==="F"?"18:30":"19:30"));
     }
   }
   async function run(q) {
@@ -174,7 +174,12 @@ function simulator(db,start) {
       const root=await read();
       const queue=(await pendingGroupRef(db,root.lineSettings.defaultGroupId).child("items").get()).val();
       const live=root.reserveAuthority.live;
-      return {date,now:+now,logbook,roles:Object.fromEntries(Object.entries(actors(root,date)).map(([k,v])=>[k,v.name])),
+      const v=root.sailingDays?.[date];
+      const end=v?.t0+36000000;
+      const phase=v?.completedAt ? (v.completedAt===end?"補位已截止 · 航次已自動結航":"已手動結航") :
+        +now>=end?"補位已截止，待排程結航":+now>=v?.openAt ?
+          "已開放 · "+(v.openingSentAt?"公告已送達":v.issue?"待核對":"公告待發送")+" · 剩約 "+Math.ceil((end-now)/60000)+" 分鐘":"";
+      return {phase,date,now:+now,logbook,roles:Object.fromEntries(Object.entries(actors(root,date)).map(([k,v])=>[k,v.name])),
         pool:(live.reservePool||[]).length,used:live.reserveUsedPool||[],
         pending:Object.values(queue||{}).map(p=>[p.kind||p.type,p.occurrenceDate,p.status].join(" · "))};
     } finally {busy=false;}

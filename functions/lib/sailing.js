@@ -49,7 +49,7 @@ function validDate(date) {
 }
 
 function closeAt(s) {
-  return s.openAt ? at(nextDay(day(s.openAt)), "00:00") : 0;
+  return s.t0 ? s.t0 + 10 * HOUR : 0;
 }
 
 function advance(s, now) {
@@ -88,9 +88,14 @@ function due(s, now) {
   if (s.issue || s.flight || s.completedAt || (s.openAt && now >= closeAt(s))) return null;
   let kind, time;
   if (s.t0) {
-    if (now >= s.openAt || s.cabinSentAt) return null;
-    kind = "cabin";
-    time = s.remindAt;
+    if (now >= s.openAt) {
+      kind = "opening";
+      time = s.openAt;
+    } else {
+      if (s.cabinSentAt) return null;
+      kind = "cabin";
+      time = s.remindAt;
+    }
   } else if (day(now) !== s.date) return null;
   else if (s.departAt) {
     kind = "departure";

@@ -18,7 +18,7 @@ function apply(s, input, now, item) {
   const flight = s.flight;
   check(s.date === date && !s.repair, "航次不符或需完成前次結算。");
   if (action === "close") {
-    check(!s.completedAt && s.t0 && !flight && !s.issue && !s.retry, "已結航、尚未發船或有未決通知。");
+    check(!s.completedAt && s.t0 && now<closeAt(s) && !flight && !s.issue && !s.retry, "已結航、尚未發船或有未決通知。");
     s.completedAt = +now;
   } else if (action === "manual") {
     advance(s, now);
@@ -79,7 +79,7 @@ async function reconcile(db, settings, date, repair, now) {
     const state = await read(ref);
     const owner = flight.owner || flight.key;
     const s = await read(dayRef(db, date));
-    if (!sent && s.retry && !s.completedAt) {
+    if (!sent && s.retry && !s.completedAt && now<closeAt(s)) {
       check(state?.busy === owner, "原補位鎖不符。");
       const itemRef = pending(db, settings, s.retry.pendingId);
       const tx = await itemRef.transaction(old => {
@@ -107,8 +107,11 @@ async function reconcile(db, settings, date, repair, now) {
       }
       if (!item || item.id !== flight.pendingId || item.type !== "sailing" || item.occurrenceDate !== date ||
           item.revision !== current.revision || locked(item, now) || (!sent && (item.sentAt || item.status === "sent"))) return;
-      return {...item, status: sent ? "sent" : valid ? "pending" : "cancelled",
-        claim: null, awaitingSettlement:null, cancelledAt: null, sentAt: sent ? new Date(time).toISOString() : null,
+      const retry=!sent && valid && item.status!=="pending";
+      return {...item,...(retry ? {retryOf:flight.key,retryGeneration:(item.retryGeneration||0)+1,
+        previousCancellation:item.cancelledAt || null} : {}),status: sent ? "sent" : valid ? "pending" : "cancelled",
+        claim: null, awaitingSettlement:null, cancelledAt: sent || valid ? null : item.cancelledAt || now.toISOString(),
+        sentAt: sent ? new Date(time).toISOString() : null,
         sentVia: sent ? "reply" : null, error: null};
     });
     check(tx.committed && (tx.snapshot.val() || sent || !valid), "原公告不存在或已變更，請人工核對。");
@@ -163,6 +166,7 @@ async function manage(db, settings, input, uid, now = new Date()) {
   });
   check(state?.audit?.[id], "未完成交易。");
   if (state.repair) await reconcile(db, settings, date, state.repair, now);
+  if(state.completedAt) await require("./sailingRuntime").cancelNotices(db,settings,state,now);
   return {status: state.status};
 }
 

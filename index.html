@@ -170,10 +170,17 @@
       .result-line { grid-template-columns: 1fr; }
       th, td { font-size: 14px; }
     }
-    .voyageDialog{width:min(94vw,530px);max-height:90dvh;overflow:auto;border:0;border-radius:18px;padding:20px;color:inherit;background:var(--card,#fff)}
+    .voyageDialog{width:min(94vw,530px);max-height:90dvh;overflow:auto;border:1px solid var(--muted);border-radius:18px;padding:20px;color:var(--text);background:var(--panel);color-scheme:dark}
     .voyageDialog::backdrop{background:#17203380}
     .clockInputs{display:grid;grid-template-columns:repeat(auto-fit,minmax(86px,1fr));gap:8px;margin:12px 0}
-    #vPreview,.voyagePanel{white-space:pre-line;line-height:1.8;overflow-wrap:anywhere;background:#f2f7fa;color:#23364a;border-radius:12px;padding:14px;margin:12px 0}
+    #vPreview,.voyagePanel{white-space:pre-line;line-height:1.7;overflow-wrap:anywhere;background:var(--panel2);color:var(--text);border-radius:var(--radius);padding:14px;margin:12px 0}
+    .voyagePanel .pair{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 12px;border-bottom:1px solid var(--panel);padding:5px 0}
+    .voyagePanel .pair span:first-child{color:var(--muted)}
+    .voyagePanel h4{color:var(--accent2);margin:12px 0 5px}
+    #sailingAdmin{min-width:0;overflow-wrap:anywhere}
+    #sailingAdmin summary{cursor:pointer;padding:12px 0;color:var(--accent2)}
+    .voyageDialog input,.voyageDialog select{max-width:100%;background:var(--panel2);color:var(--text)}
+    .clockInputs label{min-width:0}
     #deputyList{max-height:40vh;overflow:auto}
     #deputyList label{display:block;padding:9px}
     #deputyList input{width:auto;margin-right:8px}
@@ -951,9 +958,13 @@
       updateAccessUi();
     }
 
+    let todayWindow=null;
     function updateAccessUi() {
       const canWrite = cloudReady && receivedWebsiteSnapshot && firebaseUser && lineAdminAuthorized && !websiteSaving && !websiteStale;
       document.querySelectorAll(".requires-auth").forEach(el => { el.disabled = !canWrite; });
+      if(todayWindow && (!todayWindow.allowed || voyageNow()>=todayWindow.end)){
+        for(const id of ["useReserveBtn","skipReserveBtn"]) if($(id)) $(id).disabled=true;
+      }
       document.querySelectorAll(".requires-auth-control").forEach(el => { el.disabled = !canWrite; });
       const memberMasterReady = usesMemberIdentity();
       document.querySelectorAll(".requires-member-master").forEach(el => {
@@ -968,6 +979,7 @@
         $("sailingRepairs").replaceChildren();
       }
       document.querySelectorAll(".requires-line-admin").forEach(el => { el.disabled = !canManageLine; });
+      document.querySelectorAll("[data-blocked]").forEach(btn=>btn.disabled=true);
       $("automationTabBtn").style.display = lineAdminAuthorized ? "inline-flex" : "none";
       if (!lineAdminAuthorized && $("automationPanel").classList.contains("active")) {
         document.querySelectorAll(".tab-btn").forEach(x => x.classList.remove("active"));
@@ -1081,7 +1093,7 @@
       const record = state.history.find(r => r.date === todayString());
       const today = state.reservePlanDate || todayString();
       const tomorrow = state.tomorrowReserveDate || ReservePlans.nextDay(today);
-      $("reservePanel").innerHTML = `<div><span class="pill">${escapeHtml(today)}</span><span class="pill">${state.reserveQueue.length} / 5 人</span></div>${state.reserveQueue.map((ref, index) => `<div class="result-line"><div class="result-role">補位 #${index + 1}</div><div class="reserve-name"><span class="result-name">${escapeHtml(displayMemberReference(ref))}</span>${index === 0 ? '<span class="line-actions"><button id="useReserveBtn" class="btn small requires-auth">補上</button><button id="skipReserveBtn" class="btn secondary small requires-auth">跳過</button></span>' : ""}</div></div>`).join("")}${state.reserveQueue.length ? "" : '<p class="empty">尚無補位，按「補滿今日」即可補滿名單。</p>'}${(state.reserveUses || []).slice(-5).reverse().map(use => `<div class="hint">${escapeHtml(formatDateTime(use.at))}：${reserveUseDescription(use)}</div>`).join("")}`;
+      $("reservePanel").innerHTML = `<div><span class="pill">${escapeHtml(today)}</span><span class="pill">${state.reserveQueue.length} / 5 人</span></div>${state.reserveQueue.map((ref, index) => `<div class="result-line"><div class="result-role">補位 #${(state.reserveOriginalQueue||[]).indexOf(ref)+1 || index+1}</div><div class="reserve-name"><span class="result-name">${escapeHtml(displayMemberReference(ref))}</span>${index === 0 ? '<span class="line-actions"><button id="useReserveBtn" class="btn small requires-auth">補上</button><button id="skipReserveBtn" class="btn secondary small requires-auth">跳過</button></span>' : ""}</div></div>`).join("")}${state.reserveQueue.length ? "" : '<p class="empty">尚無補位，按「補滿今日」即可補滿名單。</p>'}${(state.reserveUses || []).slice(-5).reverse().map(use => `<div class="hint">${escapeHtml(formatDateTime(use.at))}：${reserveUseDescription(use)}</div>`).join("")}`;
       $("tomorrowReservePanel").innerHTML = `<div><span class="pill">${escapeHtml(tomorrow)}</span><span class="pill">${state.tomorrowReserveQueue.length} / 5 人</span></div>${state.tomorrowReserveQueue.map((ref, index) => `<div class="result-line"><div class="result-role">預定 #${index + 1}</div><div class="result-name">${escapeHtml(displayMemberReference(ref))}</div></div>`).join("")}${state.history.some(r => r.date === tomorrow) ? "" : '<p class="hint">明日船艙尚未抽出；抽出後會自動排除已上船的人。</p>'}`;
       const calls = state.reserveCalls?.[today];
       $("reservePanel").querySelectorAll(".reserve-name .result-name").forEach((el, index) => {
@@ -1091,7 +1103,7 @@
       if (!state.reserveQueue.length) return;
       const box = document.createElement("div");
       box.className = "pool-controls";
-      box.innerHTML = `<div><label for="reserveReplaceSelect">替補對象（選填，按 #1 的「補上」確認）</label><select id="reserveReplaceSelect" class="requires-auth-control"><option value="">不指定替補對象</option>${(record ? record.cabin4 : []).map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join("")}</select></div>`;
+      box.innerHTML = `<div><label for="reserveReplaceSelect">替補對象（選填，按隊首 的「補上」確認）</label><select id="reserveReplaceSelect" class="requires-auth-control"><option value="">不指定替補對象</option>${(record ? record.cabin4 : []).map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join("")}</select></div>`;
       $("reservePanel").appendChild(box);
       $("skipReserveBtn").addEventListener("click", async () => {
         const expected = state.reserveQueue[0];
@@ -1145,6 +1157,7 @@
       const queue = date === state.reservePlanDate ? state.reserveQueue :
         date === state.tomorrowReserveDate ? state.tomorrowReserveQueue : [];
       const result = await saveCloud("reserve", {operation:action,date,expected,replaced,queue});
+      if(privateReserve && action!=="refresh") await showSailingDays();
       return result.removed || [];
     }
 
@@ -1545,6 +1558,7 @@
       return payload;
     }
 
+    const voyageNow=()=>Date.now();
     let voyageRequest=0;
     async function showSailingDays({projectionReady=false}={}) {
       const request=++voyageRequest;
@@ -1568,7 +1582,14 @@
           renderReserveControls();
         }
         if (request!==voyageRequest || user !== firebaseUser || !lineAdminAuthorized) return;
-        const time = ms => ms ? new Date(ms).toLocaleString("zh-TW", {timeZone: "Asia/Taipei"}) : "—";
+        const time = ms => ms ? taipei(ms).slice(0,16).replaceAll("-","/") : "—";
+        if(date===todayString()){
+          const current=days[0];
+          todayWindow=enabled && date>=startDate ? {allowed:current?.openAt<=current?.now &&
+            !current?.completedAt && !current?.flight && !current?.issue && !current?.repair,
+            end:current?.closeAt || 0} : null;
+          updateAccessUi();
+        }
         box.textContent = enabled ? "每日發船（台灣時間）" : "自動化已關閉";
         if (!days.length) {
           const draw=state.history.find(r=>r.date===date);
@@ -1584,26 +1605,49 @@
           panel.className="voyagePanel";
           const confirmed=s.confirmed || {};
           const pending = s.reserves.filter(id => !confirmed["m" + id]);
-          panel.textContent = [
-            (s.date===order[0]?"今日 ｜ ":s.date===order[1]?"明日 ｜ ":"")+s.date+" ｜ "+voyageLabel(s.status)+" ｜ "+(s.completedAt?"已結航":"未結航")+" "+(s.issue||""),
-            "原船長：" + displayMemberReference(s.captain) + "　實際：" + displayMemberReference(s.effective) +
-              (s.takeoverAt ? "（守護天使接替）" : ""),
-            "預定發船："+time(s.departAt)+(s.t0Source==="manual"?"　人工補登 T0：":"　通知成功 T0：")+time(s.t0),
-            "四艙提醒：" + time(s.remindAt) + "　已送：" + time(s.cabinSentAt),
-            "補位開放：" + time(s.openAt),
-            ...s.reserves.map((id, i) => (i + 1) + ". " + displayMemberReference(id) +
-              (s.called.includes(id) ? " 已呼叫" : "") +
-              ({filled: " 已補上", skipped: " 已跳過"}[confirmed["m" + id]] ||
-                (s.called.includes(id) ? " 等待補上" : " 尚未呼叫"))),
-          ].join("\n");
+          const closed=s.completedAt || s.closeAt && s.now>=s.closeAt;
+          const status=s.issue || s.flight || s.repair ? "異常待核對" : closed ? "補位已截止 · 已結航" :
+            s.t0 && s.now>=s.openAt ? "補位進行中" : s.t0 ?
+              (s.cabinSentAt?"等待補位開放":"等待四艙提醒") : voyageLabel(s.status);
+          const heading=document.createElement("strong");
+          heading.textContent=(s.date===order[0]?"今日 ｜ ":s.date===order[1]?"明日 ｜ ":"")+s.date.replaceAll("-","/")+" · "+status;
+          panel.append(heading);
+          const pair=(label,value)=>{
+            const row=document.createElement("div");
+            row.className="pair";
+            for(const text of [label,value]){
+              const el=document.createElement("span");
+              el.textContent=text;
+              row.append(el);
+            }
+            panel.append(row);
+          };
+          const nick=id=>state.members?.[id]?.gameName || displayMemberReference(id);
+          pair("原船長",nick(s.captain));
+          pair("目前負責人",nick(s.effective)+(s.takeoverAt?"（守護接替）":""));
+          pair("預定發船",time(s.departAt));
+          pair(s.t0Source==="manual"?"人工補登 T0":"LINE 通知成功 T0",time(s.t0));
+          pair("四艙提醒"+(s.cabinSentAt?" · 已通知":""),time(s.remindAt));
+          pair("補位開放",time(s.openAt));
+          pair("補位截止",time(s.completedAt || s.closeAt));
+          if(!closed && s.openAt && s.now>=s.openAt)
+            pair(s.openingSentAt?"公告已送達":s.flight?"公告待核對":"公告待發送","剩約 "+Math.ceil((s.closeAt-s.now)/60000)+" 分鐘");
+          if(s.issue) pair("狀態說明",s.issue);
+          const title=document.createElement("h4");
+          title.textContent="固定補位順位";
+          panel.append(title);
+          s.reserves.forEach((id,i)=>pair((i+1)+". "+nick(id),
+            ({filled:"已補上",skipped:"已跳過"}[confirmed["m"+id]] ||
+              (s.called.includes(id)?"已通知，未確認":"尚未呼叫"))));
+          panel.append("2＝第二順位 · +2＝依序兩人 · 1,3＝第一、第三順位");
           box.append(panel);
           if (privateReserve && (s.flight || s.repair)) {
             panel.append(" · 請展開進階管理核對送達");
             repairs.textContent=s.date;
             renderSailingActions(repairs,s,time);
-          } else if (privateReserve) renderSailingActions(box, s, time);
+          } else if (privateReserve && !closed) renderSailingActions(box, s, time);
           const expected = pending[0];
-          if (s.date !== ReservePlans.nextDay(todayString(), -1) || !s.called.includes(expected)) continue;
+          if (closed || !s.openAt || s.now<s.openAt || s.date !== ReservePlans.nextDay(todayString(), -1) || !s.called.includes(expected)) continue;
           for (const [action, label] of [["filled", "補上"], ["skipped", "跳過"]]) {
             const button = document.createElement("button");
             button.className = "btn secondary small requires-line-admin";
@@ -1661,7 +1705,7 @@
     const voyageLabel = status => ({
       WAITING_CAPTAIN:"等待船長指定", WAITING_GUARDIAN:"守護天使接替",
       DEPARTURE_SCHEDULED:"已排定發船",DEPARTURE_NOTICE_PENDING:"等待發船通知",
-      DEPARTURE_NOTICE_SENT:"已發船",CABIN4_REMINDER_DUE:"等待四艙提醒",
+      DEPARTURE_NOTICE_SENT:"已通知發船",CABIN4_REMINDER_DUE:"等待四艙提醒",
       REPLACEMENT_OPEN:"開放補位",REPLACEMENT_EXHAUSTED:"補位已用盡",
       COMPLETED:"已結航",NEEDS_MANUAL_INTERVENTION:"等待管理員處理",synced:"核對完成"
     })[status] || "待核對";
@@ -1723,7 +1767,7 @@
             const invalid=!Number.isFinite(ms) || ms>clock() || manual && $("vDate").value!==s.date;
             $("vDate").setCustomValidity(invalid ? "請核對日期，不可晚於現在" : "");
             $("vPreview").textContent=invalid ? "請核對日期與時間" : manual ?
-              "實際 T0："+taipei(ms)+"\n四艙提醒："+taipei(ms+28800000)+"\n開放補位："+taipei(ms+32400000) :
+              "實際 T0："+taipei(ms)+"\n四艙提醒："+taipei(ms+28800000)+"\n開放補位："+taipei(ms+32400000)+"\n補位截止："+taipei(ms+36000000) :
               "核對送達："+taipei(ms);
           }
           if(timed){
@@ -1787,16 +1831,24 @@
       if (f) {
         const detail = document.createElement("div");
         detail.className = "hint";
-        detail.textContent = ["待核對", ({departure:"發船通知",reserve:"補位",morning:"早安",takeover:"接替",cabin:"四艙",escalation:"人工介入"})[f.kind] || "通知", "key: " + f.key, "版本 " + f.revision,
+        detail.textContent = ["待核對", ({departure:"發船通知",opening:"補位開放",reserve:"補位",morning:"早安",takeover:"接替",cabin:"四艙",escalation:"人工介入"})[f.kind] || "通知", "key: " + f.key, "版本 " + f.revision,
           time(f.startedAt), "公告 " + (f.pendingId || "指令回覆"), f.outcome,
-          f.active ? "執行保護中" : "已過保護期", ...(f.ids || []).map(id => displayMemberReference(id))].join(" ｜ ");
+          f.active ? (s.lockedUntil>s.now?"原請求仍持有發送鎖":"安全等待期間，至少 120 秒")+
+            "，最早 "+taipei(Math.max(f.startedAt+120000,s.lockedUntil||0))+" 再更新核對" : "已過最低保護期，仍須核對送達證據", ...(f.ids || []).map(id => displayMemberReference(id))].join(" ｜ ");
         box.append(detail);
       }
       function action(label, name) {
         const btn = document.createElement("button");
         btn.className = "btn secondary small requires-line-admin";
         btn.textContent = label;
-        btn.disabled = Boolean(f?.active);
+        const blocked=f?.active || name==="resume" && s.now<s.repairAt+120000 ||
+          name==="failed" && f?.acceptedAt;
+        if(blocked){
+          btn.disabled=true;
+          btn.dataset.blocked="true";
+          if(name==="failed" && f?.acceptedAt) box.append("已有成功收據，不可恢復重送。");
+          if(name==="resume") box.append("安全等待至 "+taipei(s.repairAt+120000)+" 再更新。");
+        }
         btn.onclick = async () => {
           try {
             if (name === "hold") return alert("保持鎖定，未修改資料。");
@@ -1807,6 +1859,7 @@
             const preview = await callLineAdminFunction("manageSailing", {body});
             const summary = [s.date,label,voyageLabel(preview.status),body.time ? taipei(body.time) : "", "T0："+time(preview.t0),
               "四艙提醒：" + time(preview.remindAt), "補位開放：" + time(preview.openAt),
+              "補位截止："+time(preview.t0 && preview.t0+36000000),
               body.reason, "確認以上資料？"].join("\n");
             if (!confirm(summary) || !confirm("再次確認「" + label + "」？此操作會留下稽核紀錄。")) return;
             await callLineAdminFunction("manageSailing", {body:{...body, token:preview.token}});

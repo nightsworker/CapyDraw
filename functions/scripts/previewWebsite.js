@@ -63,6 +63,9 @@ function html() {
   `;
   const demo = read("functions/scripts/simulator.html");
   return read("index.html").replace(/const firebaseConfig = [\s\S]*?const FUNCTIONS_BASE = [^;]+;/u,shim)
+    .replace('const voyageNow=()=>Date.now();','const voyageNow=()=>window.demoTime || '+Number(sim.now)+';')
+    .replace('await callLineAdminFunction("manageSailing", {body:{...body, token:preview.token}});',
+      match=>match+' await demoCommand("inspect");')
     .replace('const clock=()=>Date.now();','const clock=()=>window.demoTime || '+Number(sim.now)+';')
     .replace('return ReservePlans.day();','return ReservePlans.day(window.demoTime || '+Number(sim.now)+');')
     .replace('<div id="sailingAdmin" hidden>',()=>'<div id="sailingAdmin" hidden>'+demo)

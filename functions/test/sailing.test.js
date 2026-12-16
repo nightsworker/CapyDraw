@@ -65,6 +65,54 @@ async function setup(seed = true) {
   return {db, settings, state, tick, items, run};
 }
 
+for(const [seconds,kind] of [[28800,"cabin"],[32399,"cabin"],[32400,"opening"],[35999,"opening"],[36000,null],[36001,null]]) {
+  test("ten-hour boundary +"+seconds,async()=>{
+    const {run,state,tick}=await setup();
+    const start=now("09:00");
+    await run(start,"!發船時間 立刻");
+    const time=new Date(+start+seconds*1000);
+    assert.equal(due(state(),time)?.kind||null,kind);
+    const result=await run(time,"!補位 2","admin");
+    assert.deepEqual(result.users,kind==="opening"?["user9"]:[]);
+    await tick(time);
+    if(seconds>=36000)assert.equal(state().completedAt,+start+36000000);
+  });
+}
+test("delayed opening uses officers and current rank status only once",async()=>{
+  const {run,tick,items,state}=await setup();
+  await run(now("09:00"),"!發船時間 現在");
+  await tick(now("18:00"));
+  await tick(now("18:01"));
+  assert.equal(items().filter(x=>x.kind==="opening").length,1);
+  await run(now("18:02"),"!補位 2","admin");
+  const result=await run(now("18:21"));
+  assert.deepEqual(result.users,["user13","user15"]);
+  assert.match(result.text,/剩餘約 39 分鐘/);
+  assert.match(result.text,/2. 角色9 ｜ 已通知/);
+  assert.equal(state().openingSentAt,+now("18:21"));
+  await tick(now("18:22"));
+  assert.equal((await run(now("18:23"))).text,"");
+});
+test("opening timeout freezes delivery even across expiry",async()=>{
+  const {run,tick,state}=await setup();
+  await run(now("09:00"),"!發船時間 立刻");
+  await tick(now("18:00"));
+  await assert.rejects(run(now("18:10"),"","user1",{fail:"timeout"}));
+  assert.equal(state().flight.kind,"opening");
+  assert.equal((await run(now("18:11"))).text,"");
+  await tick(now("19:01"));
+  assert.equal(state().flight.kind,"opening");
+  assert.ok(state().completedAt);
+});
+test("automatic close cancels unclaimed opening and cabin; no auto consumption",async()=>{
+  const {run,tick,items,state}=await setup();
+  await run(now("09:00"),"!發船時間 立刻");
+  for(const time of ["17:00","18:00","19:00"])await tick(now(time));
+  assert.deepEqual(items().filter(x=>x.kind!=="departure").map(x=>x.status),["cancelled","cancelled"]);
+  assert.ok(!state().used);
+  assert.equal((await run(now("19:01"))).text,"");
+});
+
 for (const arg of ["9:30","09:30","13:30","14:00","00:00","現在","馬上","立刻",
   "14:01","24:00","25:00","12:60","","12:1","8:00 多餘","-1","9:30:00"]) {
   test("departure validation " + arg, () => {
@@ -216,7 +264,7 @@ test("yesterday open after midnight; 8h failure retries; 9h gate not delayed", a
   await assert.rejects(run(after("00:30"), "", "user1", {fail: 400}));
   assert.match((await run(after("00:40"))).text, /50 分鐘/u);
   assert.equal(day(state().openAt), "2026-12-18");
-  assert.match((await run(after("01:30"), "!補位 2", "admin")).text, /2026-12-17/u);
+  assert.match((await run(after("01:30"), "!補位 +2", "admin")).text, /2026-12-17/u);
 });
 
 test("next publication never steals current reminders or reserve calls", async () => {
@@ -230,7 +278,7 @@ test("next publication never steals current reminders or reserve calls", async (
   assert.equal(state("2026-12-18").departAt, +after("10:00"));
   await tick(now("21:00"));
   assert.match((await run(now("21:00"))).text, /2026-12-17/u);
-  assert.equal((await run(now("22:00"), "!補位 2", "admin")).users.length, 2);
+  assert.equal((await run(now("22:00"), "!補位 +2", "admin")).users.length, 2);
 });
 
 test("reserve order, permissions, counts, deduplication and exhausted list", async () => {
@@ -238,7 +286,7 @@ test("reserve order, permissions, counts, deduplication and exhausted list", asy
   assert.match((await run(now("07:00"), "!補位 1", "admin")).text, /尚未啟動/u);
   await run(now("09:00"), "!發船時間 立刻");
   await tick(now("17:00"));
-  const call = (count, options) => run(now("18:00"), "!補位 " + count, "admin", options);
+  const call = (count, options) => run(now("18:00"), "!補位 " + (Number.isInteger(count) && count>0 ? "+"+count : count), "admin", options);
   assert.match((await run(now("18:00"), "!補位 1")).text, /僅限/u);
   for (const n of [0,-1,1.5,6,"","3 2"]) assert.match((await call(n)).text, /有效/u);
   const first = await call(2, {key: "repeat"});
@@ -257,7 +305,7 @@ test("concurrent reserve, failed reply, website confirmation and pool fairness",
   const {run, db, state, settings} = await setup();
   const main = db.value.guildDraw.main;
   await run(now("09:00"), "!發船時間 立刻");
-  const call = options => run(now("18:00"), "!補位 2", "admin", options);
+  const call = options => run(now("18:00"), "!補位 +2", "admin", options);
   await assert.rejects(call({fail: 400}));
   assert.ok(!state().called);
   const options = {now: now("18:00"), pick: () => 0};
@@ -352,7 +400,7 @@ test("two simultaneous reserve commands and two departure carriers", async () =>
   await tick(now("09:00"));
   const replies = await Promise.all([run(now("09:00")), run(now("09:00"))]);
   assert.equal(replies.filter(r => r.text.includes("時間到")).length, 1);
-  const call = () => run(now("18:00"), "!補位 2", "admin");
+  const call = () => run(now("18:00"), "!補位 +2", "admin");
   const users = (await Promise.all([call(), call()])).flatMap(r => r.users);
   assert.equal(users.length, new Set(users).size);
   assert.ok(users.includes("user8"));
@@ -380,11 +428,14 @@ test("multiple open dates reject; failed officer preflight cannot forge a receip
   await run(now("16:30"));
   await runtime.publish(db, settings, {...draw, date: "2026-12-18", id: "18"}, now("16:35"));
   await run(after("00:30"), "!發船時間 現在");
-  assert.match((await run(after("10:00"), "!補位 2", "admin")).text, /無法確定/u);
+  // Simulate an overlapping imported voyage for ambiguity protection.
+  state().t0=+after("00:30");
+  state().openAt=+after("09:30");
+  assert.match((await run(after("10:00"), "!補位 +2", "admin")).text, /無法確定/u);
   const main = db.value.guildDraw.main;
   main.reservePlanDate = "2026-12-18";
   main.reserveCalls = {[D]: {confirmed: Object.fromEntries(main.reserveQueue.map(id => ["m" + id, "skipped"]))}};
-  assert.match((await run(after("10:01"), "!補位 2", "admin")).text, /2026-12-18/u);
+  assert.match((await run(after("10:01"), "!補位 +2", "admin")).text, /2026-12-18/u);
 });
 
 test("previous-day website confirmation leaves current queue intact", async () => {
@@ -394,7 +445,7 @@ test("previous-day website confirmation leaves current queue intact", async () =
   await run(now("11:00"), "!發船時間 14:00");
   await tick(now("14:00"));
   await run(now("16:30"));
-  await run(after("01:30"), "!補位 2", "admin", {invalid: ["user8","user9"]});
+  await run(after("01:30"), "!補位 +2", "admin", {invalid: ["user8","user9"]});
   main.reservePlanDate = "2026-12-18";
   main.reserveQueue = ["17","18","19","20","21"];
   const options = {previousDate: D, now: after("01:40"), pick: () => 0};
@@ -425,6 +476,6 @@ test("private receipt survives lost public projection; admin sees stuck or missi
   assert.match(await issue(), /補位鎖/u);
   delete db.value.guildDraw.main.reserveCalls;
   assert.match(await issue(), /缺少已呼叫/u);
-  assert.deepEqual((await run(now("18:02"), "!補位 1", "admin")).users, ["user9"]);
+  assert.deepEqual((await run(now("18:02"), "!補位 +1", "admin")).users, ["user9"]);
   assert.ok(state().called.m8);
 });

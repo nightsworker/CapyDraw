@@ -51,7 +51,22 @@ function render(s, kind, now, users, officers = [], ids = [], left = 0) {
         "尚未上船的小朋友請儘快上四艙，並務必捐滿三張船票！",
         "距離補位階段約剩 " + Math.ceil((s.openAt - now) / 60000) + " 分鐘，請把握時間喔！"];
       break;
-    case "reserve":
+  case "opening": {
+    const {closeAt,hm}=require("./sailing");
+    const end=closeAt(s);
+    const list=(s.reserves||[]).map((id,i)=>{
+      const k="m"+id;
+      const status={filled:"已補上",skipped:"已跳過"}[s.used?.[k]] || (s.called?.[k]?"已通知":"待通知");
+      return (i+1)+". "+name(id)+" ｜ "+status;
+    });
+    lines=["🚢 "+s.date+" 第四船艙補位階段開始！",officers.map(member).join(" "),
+      "現在可以安排補位囉！本喵幫大家排好順位了。",list.join("\n"),
+      "補位截止（台灣時間）："+require("./reservePlans").day(end)+" "+hm(end)+
+      "，剩餘約 "+Math.ceil((end-now)/60000)+" 分鐘",
+      "!補位 +2：依序通知兩位\n!補上 2：確認第二順位已上船\n!跳過 1,3：跳過第一、第三順位\n!補位名單：查看進度"];
+    break;
+  }
+  case "reserve":
       lines = ["📢 第四船艙補位通知！（" + s.date + "）", ids.map(member).join("\n"),
         (ids.length === 1 ? "請" : "請以上 " + ids.length + " 位補位成員") +
         "儘快上四艙，並務必捐滿三張船票！", "本航次剩餘補位名額：" + left + " 位。"];

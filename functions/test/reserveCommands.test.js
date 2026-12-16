@@ -21,7 +21,7 @@ function setup(){
   main.reserveOriginalQueue=ids;
   ensure(main,{now});
   const s={recordId:"r",date,group:pendingGroupKey("G"),publishedAt:now.toISOString(),
-    names:{m1008:"One",m1009:"A B",m1010:"Three"},reserves:ids,t0:+now-36000000,openAt:+now-3600000};
+    names:{m1008:"One",m1009:"A B",m1010:"Three"},reserves:ids,t0:+now-34200000,openAt:+now-1800000};
   const live={...main,version:1,inputs:fixture(),frozen:{[date]:ids},records:{[date]:r},reserveCalls:{}};
   const settings={privateReserve:true,defaultGroupId:"G",sailing:{enabled:true,startDate:yesterday},adminLineUserIds:{boss:true}};
   const root={main,reserveAuthority:{live},sailingDays:{[date]:s},lineSettings:settings};
@@ -51,6 +51,50 @@ test("cannot fill a skipped rank",async()=>{
   await run("!跳過 2");
   assert.match(await run("!補上 2"),/已跳過/);
   assert.equal(live().reserveUses.length,1);
+});
+for(const verb of ["補位","補上","跳過"]){
+  for(const [args,expected] of [["2",["1009"]],["+2",["1008","1009"]],["1,3",["1008","1010"]],
+    ["1， 3 "+date,["1008","1010"]],["A B",["1009"]],["1, 2, 3",["1008","1009","1010"]]]){
+    test(verb+" "+args+" uses fixed ranks",async()=>{
+      const {db,run,live}=setup();
+      const input="!"+verb+" "+args;
+      await run(input,"boss","evt");
+      const current=db.value.guildDraw.sailingDays[date];
+      if(verb==="補位"){
+        assert.deepEqual(current.flight.ids,expected);
+        assert.ok(!live().reserveUses?.length);
+      }else{
+        assert.deepEqual(live().reserveUses.map(u=>u.memberId),expected);
+        assert.deepEqual(live().frozen[date],["1008","1009","1010"]);
+        assert.equal(await run(input,"boss","evt"),undefined);
+        assert.equal(live().reserveUses.length,expected.length);
+      }
+    });
+  }
+  test(verb+" invalid or mixed selections are atomic",async()=>{
+    for(const arg of ["0","-1","+0","+6","1,1","1,4","1,3,5","1,6","1,","1,A","2 3","+4","2 "+date+" "+date]){
+      const {run,live,db}=setup();
+      assert.ok(await run("!"+verb+" "+arg));
+      assert.ok(!db.value.guildDraw.sailingDays[date].flight);
+      assert.ok(!live().reserveUses?.length);
+    }
+  });
+  test(verb+" respects cutoff even before tick",async()=>{
+    const {s,run,live}=setup();
+    s.t0=+now-36000000;
+    s.openAt=+now-3600000;
+    await run("!"+verb+" 1");
+    assert.ok(!s.flight && !live().reserveUses?.length);
+    assert.match(await run("!補位名單"),/已結航/);
+  });
+}
+test("batch rejects already skipped rank, +n uses next unconfirmed",async()=>{
+  const {run,live}=setup();
+  await run("!跳過 2");
+  assert.match(await run("!補上 1,2"),/已跳過/);
+  assert.equal(live().reserveUses.length,1);
+  await run("!補上 +2");
+  assert.deepEqual(live().reserveUses.map(u=>u.memberId),["1009","1008","1010"]);
 });
 test("skip usage and duplicate names never mutate",async()=>{
   const {s,run,live}=setup();
@@ -88,7 +132,7 @@ test("skipping rank one makes the next explicit call select rank two",async()=>{
   const {run,s}=setup();
   assert.match(await run("!跳過 1"),/第 1 位/);
   assert.equal(s.flight,undefined);
-  assert.match(await run("!補位 1"),/A B/);
+  assert.match(await run("!補位 +1"),/A B/);
 });
 
 test("filled, called and unknown states",async()=>{

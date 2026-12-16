@@ -151,7 +151,7 @@ async function main() {
     await runtime.publish(a, settings, record, when("08:00"));
     const go = await book(b, "!發船時間 立刻", when("09:00"));
     await reply(a, go, when("09:00"));
-    const call = await book(a, "!補位 1 " + date, when("18:00"));
+    const call = await book(a, "!補位 +1 " + date, when("18:00"));
     assert.equal(call.date, date, call.message.text);
     assert.match(call.message.text, /Test9/u);
     await mainRef.set(fixture);
@@ -161,7 +161,7 @@ async function main() {
     await reply(b, call, when("18:01"));
     await auth.operate(b, {action: "filled", date, expected: "9"}, when("18:02"));
     await mainRef.set({...fixture, reserveUses: []});
-    const again = await book(a, "!補位 1", when("18:03"));
+    const again = await book(a, "!補位 +1", when("18:03"));
     assert.match(again.message.text, /Test10/u);
     await reply(b, again, when("18:03"));
     const frozen = await auth.resolve(b, future, when("18:04"));
@@ -178,7 +178,7 @@ async function main() {
     let sends = 0;
     const [web, line, announcement] = await Promise.allSettled([
       auth.operate(b, {action:"skipped", date, expected:"10"}, when("18:05")),
-      book(a, "!補位 1", when("18:05")),
+      book(a, "!補位 +1", when("18:05")),
       consumePendingAnnouncements({db:b, event:event(), defaultGroupId:"G", now:sendTime, clock:() => sendTime,
         renderDraw:async (r, item) => renderPendingDraw(await auth.resolve(b, r, sendTime), item, {}, "G"),
         sailing:{publish:async () => { throw Error("simulated voyage outage"); }},
@@ -231,7 +231,8 @@ async function main() {
     assert.equal((await runtime.recoverPublication(b, settings, future.id, future.date, null, checkTime)).status,
       "existing");
     assert.deepEqual((await cross.get()).val(), completed);
-    console.log("PASS manual T0, cross-midnight opening and D+2 close");
+    assert.equal(completed.completedAt,+manualTime+36000000);
+    console.log("PASS manual T0, cross-midnight opening and ten-hour close");
   } finally {
     await Promise.all(apps.map(app => deleteApp(app)));
   }

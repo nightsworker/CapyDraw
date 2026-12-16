@@ -63,7 +63,7 @@ test("late manual entry never sends an expired fourth cabin reminder", async () 
   const {commit,state} = setup();
   await commit({...manual,time:+t("14:10")},t("23:30"));
   assert.equal(state().status,"REPLACEMENT_OPEN");
-  assert.equal(due(state(),t("23:31")),null);
+  assert.equal(due(state(),t("23:31")).kind,"opening");
 });
 
 test("manual close keeps T0 and unconfirmed called members; refuses replacements", async () => {
@@ -81,7 +81,7 @@ for (const start of ["10:30","16:30"]) test("automatic close preserves unresolve
   const time = +t(start);
   const s = {t0:time,openAt:time + 9*hour,remindAt:time+8*hour,flight:{key:"F"}};
   const {db,state} = setup({...s,nextDueAt:closeAt(s)});
-  const end = t("00:00",start === "10:30" ? "2026-12-18" : "2026-12-19");
+  const end = new Date(time+10*hour);
   await runtime.tick(db,settings,end);
   assert.equal(state().completedAt,+end);
   assert.equal(state().nextDueAt,0);
@@ -130,9 +130,9 @@ test("confirmed rejection restores same pending without push",async () => {
 
 test("dated reservation requires admin, calendar date and a unique open voyage",async () => {
   const next = "2026-12-18";
-  const now = t("20:00",next);
+  const now = t("01:35",next);
   const {state,db,command} = setup({t0:+t("16:30"),openAt:+t("01:30",next)});
-  Object.assign(db.value.guildDraw.sailingDays,{[next]:{...state(),date:next,openAt:+t("19:00",next)}});
+  Object.assign(db.value.guildDraw.sailingDays,{[next]:{...state(),date:next,openAt:+t("01:30",next)}});
   assert.match((await command("1",now)).message.text,/兩個航次/u);
   assert.match((await command("1 2026-02-30",now)).message.text,/有效日期/u);
   assert.match((await command("1 " + date,now,"not-admin")).message.text,/僅限/u);
@@ -142,14 +142,14 @@ test("dated reservation requires admin, calendar date and a unique open voyage",
 });
 
 test("private called marker alone prevents repeating a rank", async () => {
-  const {db,state,command} = setup({t0:+t("08:00"),openAt:+t("17:00")});
+  const {db,state,command} = setup({t0:+t("08:30"),openAt:+t("17:30")});
   db.value.guildDraw.reserveAuthority.live.reserveCalls = {[date]:{called:{m8:+t("17:01")}}};
-  await command("1",t("18:00"));
+  await command("+1",t("18:00"));
   assert.deepEqual(state().flight.ids,["9"]);
 });
 
 test("reserve recovery retries only the original IDs through one pending",async () => {
-  const {state,db,command,commit} = setup({t0:+t("08:00"),openAt:+t("17:00")});
+  const {state,db,command,commit} = setup({t0:+t("08:30"),openAt:+t("17:30")});
   const call = await command("1",t("18:00"));
   await runtime.finish(db,call,"unknown",t("18:01"));
   await commit({date,action:"failed",reason:"verified",revision:3,key:call.key},t("18:04"));
@@ -174,7 +174,7 @@ test("website operations are allowlisted and officers have no raw LINE identifie
 });
 
 test("expired retry keeps a recoverable lock until audited release", async () => {
-  const {state,db,command,commit} = setup({t0:+t("08:00"),openAt:+t("17:00")});
+  const {state,db,command,commit} = setup({t0:+t("08:30"),openAt:+t("17:30")});
   const call = await command("1",t("18:00"));
   await runtime.finish(db,call,"unknown",t("18:01"));
   await commit({date,action:"failed",reason:"verified",revision:3,key:call.key},t("18:04"));
