@@ -8,7 +8,8 @@ const {bindingMap, render} = require("./sailingMessages");
 const {closeAt, validDate} = require("./sailing");
 const authority = require("./reserveAuthority");
 const {drawClaimKey, roleDigest} = require("./drawLineDelivery");
-const {retrySettlement, report} = require("./drawReplySettlement");
+const {retrySettlement, report, HISTORICAL_SOURCE} = require("./drawReplySettlement");
+const {isDrawPublishedToLine} = require("./drawKnowledge");
 const {buildPendingAnnouncement, enqueuePendingAnnouncement, pendingGroupRef,
   pendingGroupKey, pendingEventKey, webhookEventId} = require("./linePendingAnnouncements");
 
@@ -68,11 +69,16 @@ async function matchesGroup(db, settings, receipt) {
 }
 
 async function publish(db, settings, record, now = new Date(), {requireClaim = false} = {}) {
+  if (settings.privateReserve === false || !settings.defaultGroupId ||
+      !enabled(record?.date, settings.sailing) ||
+      ![day(now), nextDay(day(now))].includes(record?.date) || !isDrawPublishedToLine(record)) return;
   const initial = fromDraw(record, settings.sailing, now);
-  if (!initial || !settings.defaultGroupId || settings.privateReserve === false) return;
+  // Eligible but malformed publications must surface in settlement warnings.
+  authority.check(initial, "航次資料不完整。");
   initial.group = pendingGroupKey(settings.defaultGroupId);
   // The dispatcher can observe history before the Reply claim is committed.
   const claim = await read(db.ref("guildDraw/lineSchedules/drawClaims/" + drawClaimKey(record.id)));
+  if (claim?.owner === "reply" && claim.receipt?.source === HISTORICAL_SOURCE) return;
   if (requireClaim || claim || record.lineReplyReceipts || record.lastLineSendMode === "reply") {
     authority.check(claim?.status === "sent" && claim.recordId === record.id &&
       ["manual", "reply"].includes(claim.owner), "抽籤公告尚未完成結算。");

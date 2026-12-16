@@ -190,7 +190,12 @@ async function main() {
     assert.ok(!(await voyage.get()).exists());
     const published = (await publicFuture.get()).val();
     assert.equal(published.lineSendCount, 1);
-    const recoveries = await Promise.all([a,b].map(db =>
+    // Cold clients, no cached state from either the sender or the operator.
+    const fresh = ["restart1","restart2"].map(name => initializeApp({
+      projectId, databaseURL: "http://" + host + "?ns=" + projectId,
+    }, name));
+    apps.push(...fresh);
+    const recoveries = await Promise.all(fresh.map(app => getDatabase(app)).map(db =>
       runtime.recoverPublication(db, settings, future.id, future.date, null, sendTime)));
     assert.deepEqual(recoveries.map(r => r.status).sort(), ["created", "existing"]);
     assert.deepEqual((await voyage.child("reserves").get()).val(), tomorrowIds);
@@ -222,6 +227,10 @@ async function main() {
     assert.equal((await cross.child("openAt").get()).val(),Date.parse("2026-12-21T01:30:00+08:00"));
     await runtime.tick(b, settings, new Date("2026-12-22T00:00:00+08:00"));
     assert.equal((await cross.child("status").get()).val(),"COMPLETED");
+    const completed = (await cross.get()).val();
+    assert.equal((await runtime.recoverPublication(b, settings, future.id, future.date, null, checkTime)).status,
+      "existing");
+    assert.deepEqual((await cross.get()).val(), completed);
     console.log("PASS manual T0, cross-midnight opening and D+2 close");
   } finally {
     await Promise.all(apps.map(app => deleteApp(app)));

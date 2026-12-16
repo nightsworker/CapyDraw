@@ -162,6 +162,7 @@ const {
 } = require("./lib/linePendingAnnouncements");
 const {consumePendingAnnouncements} = require("./lib/linePendingRuntime");
 const sailing = require("./lib/sailingRuntime");
+const {report: reportSettlement} = require("./lib/drawReplySettlement");
 const authority = require("./lib/reserveAuthority");
 const sailingAdmin = require("./lib/sailingAdmin");
 const {validDate} = require("./lib/sailing");
@@ -1658,7 +1659,7 @@ exports.sendDrawToLine = onRequest({
     return;
   }
   await sailing.publish(db, policy, outcome.record)
-    .catch(() => logger.error("Manual draw sailing initialization failed"));
+    .catch(() => logSailingFailure("manual", outcome.record));
   json(res, 200, {
     ok: true,
     unboundMembers: outcome.unboundMembers,
@@ -2274,6 +2275,11 @@ async function dispatchFixedSchedules({db, items, runs, bindings, defaultGroupId
   return {dueCount, claimedCount, outcomes};
 }
 
+function logSailingFailure(origin, record) {
+  reportSettlement(data => logger.error("Draw publication settlement", {...data, origin}),
+    {recordId:record.id, drawDate:record.date}, "sailing", false, "sailing-initialization-failed");
+}
+
 exports.scheduleDispatcher = onSchedule({
   region: REGION,
   schedule: "every 1 minutes",
@@ -2321,7 +2327,7 @@ exports.scheduleDispatcher = onSchedule({
     const result = await dispatchTomorrowDraw({
       resolveReserves: policy.privateReserve ? record => authority.resolve(db, record, now) : null,
       onPublished: record => sailing.publish(db, policy, record, now, {requireClaim:true})
-        .catch(() => logger.error("Published sailing initialization failed")),
+        .catch(() => logSailingFailure("scheduler", record)),
       settings: tomorrowSettings,
       occurrence: tomorrowOccurrence,
       runRef: db.ref(`guildDraw/lineSchedules/tomorrowRuns/${tomorrowOccurrence.runKey}`),

@@ -78,6 +78,47 @@ test("history shifted after HTTP 200: DB-only recovery authorizes only after set
 
 const outage = async () => { throw Error("simulated voyage outage"); };
 
+test("historical receipt cannot authorize via scheduler, seed or normal DB-only recovery", async () => {
+  const c = await setup();
+  await c.run(null, outage);
+  c.claim().receipt.source = "historical-reply-reconstruction-v1";
+  delete c.claim().receipt.reserveSnapshot;
+  const row = c.root.main.history[0];
+  await runtime.publish(c.db,c.settings,row,now,{requireClaim:true});
+  c.settings.sailing.seed = {date,recordId:row.id,index:0};
+  await runtime.tick(c.db,c.settings,now);
+  assert.equal(c.day(),undefined);
+  // Simulate loss of public metadata; only the manifest path may restore it.
+  c.root.main.history[0] = clone(record);
+  const before = clone(c.root);
+  await assert.rejects(c.recover(), /Historical repair manifest required/u);
+  assert.deepEqual(c.root,before);
+});
+
+test("eligible voyage with a malformed published roster is traceable, not silently ignored", async () => {
+  const c = await setup();
+  delete c.root.main.history[0].memberIdentity.guardian.nameSnapshot;
+  const result = await c.run();
+  assert.equal(c.claim().status,"sent");
+  assert.equal(c.day(),undefined);
+  assert.deepEqual(result.warnings,["sailing-initialization-failed"]);
+  assert.equal(c.logs.at(-1).recoveryRequired,true);
+  assert.equal(c.logs.at(-1).drawRecordId,record.id);
+});
+
+test("restart with only persisted RTDB data recovers the voyage without LINE or a second publication", async () => {
+  const c = await setup();
+  await c.run(null,outage);
+  const restarted = new MemoryDb({guildDraw:c.root});
+  const outcome = await runtime.recoverPublication(restarted,clone(c.settings),record.id,date,null,now);
+  assert.equal(outcome.status,"created");
+  assert.deepEqual([...restarted.queues.keys()],["guildDraw/sailingDays/" + date]);
+  const voyage = restarted.value.guildDraw.sailingDays[date];
+  assert.equal(voyage.effective,record.memberIdentity.captain.memberId);
+  assert.deepEqual(voyage.reserves,ids);
+  assert.equal(c.sends,1);
+});
+
 test("post-claim outage: concurrent retries only write one day, not history or claim", async () => {
   const c = await setup();
   const result = await c.run(null, outage);

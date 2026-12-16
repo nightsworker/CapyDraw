@@ -3,6 +3,10 @@
 const {drawClaimKey, markDrawPublished, roleDigest, listHistoryEntries} = require("./drawLineDelivery");
 const {isDrawPublishedToLine} = require("./drawKnowledge");
 
+// Reconstructed receipts belong exclusively to the manifest-guarded repair
+// tool. They are never live authorization, even on today's date.
+const HISTORICAL_SOURCE = "historical-reply-reconstruction-v1";
+
 function report(log, receipt, stage, committed, category = null) {
   const safe = value => typeof value === "string" && /^[\w-]{1,128}$/u.test(value) &&
     !/[UCR][0-9a-f]{32}/iu.test(value) ? value : "invalid";
@@ -61,6 +65,7 @@ async function retrySettlement(db, recordId, log, {verifyReceipt, onPublished} =
   if (claim?.recordId !== recordId || claim.owner !== "reply" || claim.receipt?.recordId !== recordId ||
       !["sent","publication-pending"].includes(claim.status)) throw new Error("Missing verified receipt");
   const {receipt} = claim;
+  if (receipt.source === HISTORICAL_SOURCE) throw new Error("Historical repair manifest required");
   if (verifyReceipt) await verifyReceipt(receipt);
   const history = db.ref("guildDraw/main/history");
   const matches = listHistoryEntries((await history.get()).val()).filter(x => x.record?.id === recordId);
@@ -77,4 +82,4 @@ async function retrySettlement(db, recordId, log, {verifyReceipt, onPublished} =
   return published;
 }
 
-module.exports = {saveReceipt, settleReceipt, retrySettlement, report};
+module.exports = {saveReceipt, settleReceipt, retrySettlement, report, HISTORICAL_SOURCE};
