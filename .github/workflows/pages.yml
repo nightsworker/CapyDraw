@@ -1,0 +1,41 @@
+name: Approved Pages release
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Approved full main SHA
+        required: true
+        type: string
+permissions: {}
+concurrency: pages-release
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main' && inputs.commit == github.sha
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: node tools/pages.js release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pages-checksums
+          path: |
+            build-pages/release/manifest.json
+            build-pages/release/SHA256SUMS.txt
+          if-no-files-found: error
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: build-pages/release/site
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main' && inputs.commit == github.sha
+    runs-on: ubuntu-latest
+    environment: github-pages
+    permissions:
+      pages: write
+      id-token: write
+    steps:
+      - uses: actions/deploy-pages@v4

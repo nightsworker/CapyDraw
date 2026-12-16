@@ -19,4 +19,6 @@ firebase-debug.*.log
 .secret.local
 .secret.*.local
 .env*
+/build-pages/
+/build-pages/
 !.env.example
